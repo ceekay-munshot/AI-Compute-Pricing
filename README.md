@@ -20,8 +20,10 @@ says otherwise.
 price-per-1M-tokens reference view, the peer matrix and the market-share
 signal, plus the *Quality / Value Scatter* subtab.
 
-**GPU Hardware Pricing** — `$/GPU-hour` month-on-month by GPU model, with both
-subtabs: *Financial Correlation* and *Infra Monitoring*.
+**GPU Hardware Pricing** — `$/GPU-hour` month-on-month by GPU model, with three
+subtabs: *Financial Correlation*, *Infra Monitoring* and *Compute Forward Curve*
+(the Polymarket-implied forward path to Dec 2028 — see
+[Divergence from google-dash](#divergence-from-google-dash)).
 
 The GPU table's **$/kW-hr** column is the hourly price divided by the card's rated
 board power, read from getdeploying's own structured data rather than hardcoded —
@@ -136,6 +138,31 @@ repo has deliberately moved first, and they are all presentation:
   sits on Model Pricing and its pricing-history chart sits on AI Adoption. Both
   components are carried over unmodified, only re-parented. Porting this back
   would mean adding a tab google-dash does not want.
+- **The Compute Forward Curve subtab** on GPU Hardware Pricing. google-dash has
+  no such view. It reproduces Polymarket's implied forward curve for Nvidia GPU
+  rental: the market-implied monthly path for the OCPI settlement price out to
+  Dec 2028, per GPU (H100 / H200 / B200 / B300), with a middle-50% likely-range
+  band. `/api/gpu-forward-curve` fetches the Polymarket Gamma ladders server-
+  side, aggregates each month's "Above $X" odds into a Polymarket-implied Rental
+  Price (median where the ladder brackets it; thin far-months flagged
+  low-confidence, never extrapolated), and edge-caches the result (~1h) with a
+  24h last-good fail-soft copy — never KV, never fabricated. The plotted value
+  is the **median**, matching Polymarket's own display; the trapezoidal mean is
+  computed too but is unreliable once the top rung still carries mass, so it is
+  not the line. The maths live in `functions/api/_forward-curve.js` and are unit-
+  tested against the real near/far ladder shapes.
+  - **Ornn OCPI data is gated OFF by default.** The settled spot index and its
+    3-month history (the solid line + spot KPI) come from Ornn, whose
+    [Terms of Use](https://data.ornn.com/terms) permit only internal/personal
+    use and forbid publishing, redistributing or caching their index values in
+    raw *or derived* form without a separate signed written agreement — and state
+    that **attribution does not constitute consent**. Because this dashboard is
+    public, the route does **not fetch, cache or display any Ornn data** unless
+    the environment variable **`ORNN_LICENSE_OK`** is set (to `1`/`true`/`yes`/
+    `on`), which should happen only once such an agreement is in place. By
+    default the subtab shows the Polymarket-implied forward alone (Polymarket
+    reads are public, and the implied prices are derived from Polymarket's own
+    odds, not Ornn's data) with the spot slot marked *licensing pending*.
 - **The Price Resilience badge** on GPU → Financial Correlation reads
   *Stable/up* · *Mixed* · *Falling* where google-dash reads only *Stable/up* or
   *Falling*, and its period unit follows the month/quarter axis instead of
@@ -252,10 +279,13 @@ copied endpoints was removed here:
 
 Those three removals are what keeps this repo read-only, and each carries a
 comment saying so. They are no longer the only backend divergence: of the 27
-Functions files shared with google-dash, 13 have been modified here and 5 are new
+Functions files shared with google-dash, 13 have been modified here and 7 are new
 (`_edge-cache.js`, `_gpu-tracked-skus.js`, `_gpu-weekly-history.js`,
-`_model-openness.js`, `_model-price-basis.js`). See
-[Divergence from google-dash](#divergence-from-google-dash).
+`_model-openness.js`, `_model-price-basis.js`, and the Compute Forward Curve pair
+`gpu-forward-curve.js` + `_forward-curve.js`). The forward-curve route is the one
+new endpoint that reads neither KV nor the shared store — it fetches Polymarket
+(and, only when `ORNN_LICENSE_OK` is set, Ornn) live and edge-caches the result.
+See [Divergence from google-dash](#divergence-from-google-dash).
 
 There are no capture scripts, cron triggers, scheduled workers, fixtures,
 migrations or backfills here, and **no `.github` directory at all**. There is one

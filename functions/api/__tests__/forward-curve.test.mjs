@@ -1,0 +1,252 @@
+/**
+ * The Polymarket-implied forward curve maths. These pin down the parts that are
+ * easy to get subtly wrong and serve a plausible-but-false price:
+ *   - the strike comes from the title, never from groupItemThreshold (a row index);
+ *   - Yes-prob is read by outcome label, not blind index 0;
+ *   - the survival function is clamped non-increasing before any crossing;
+ *   - the median is interpolated at p=0.5 and the band at p=0.75 / p=0.25;
+ *   - a far-dated ladder whose top rung still carries mass is flagged
+ *     low-confidence and the MEAN (not the median) is the thing that goes wrong;
+ *   - a month that does not bracket the median yields null, never a guess.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseStrike,
+  parseYesProb,
+  marketVolume,
+  buildLadder,
+  crossingStrike,
+  trapezoidalMean,
+  summarizeLadder,
+  enumerateMonths,
+  forwardSlug,
+  monthEndDate,
+  monthId,
+  monthLabel,
+  spotFromOrnnLatest,
+  historyFromOrnn,
+  computeForwardCurve,
+} from '../_forward-curve.js';
+
+/** A rung in Polymarket's wire shape: strike in the title, prices JSON-encoded. */
+function rung(strike, yesProb, { volume = 1000, outcomesReversed = false } = {}) {
+  const yes = String(yesProb);
+  const no = String(+(1 - yesProb).toFixed(6));
+  return {
+    groupItemTitle: 'Above $' + strike.toFixed(2),
+    groupItemThreshold: '7', // deliberately bogus: must be ignored
+    question: 'H100 average rental price above $' + strike.toFixed(2) + ' in December 2026?',
+    outcomes: outcomesReversed ? '["No", "Yes"]' : '["Yes", "No"]',
+    outcomePrices: outcomesReversed ? `["${no}", "${yes}"]` : `["${yes}", "${no}"]`,
+    volumeNum: volume,
+    closed: false,
+  };
+}
+
+/* ── strike parsing ─────────────────────────────────────────────────────── */
+
+test('parseStrike reads the dollar strike from the title, not groupItemThreshold', () => {
+  assert.equal(parseStrike({ groupItemTitle: 'Above $9.40', groupItemThreshold: '3' }), 9.40);
+  assert.equal(parseStrike({ groupItemTitle: 'Above $36', groupItemThreshold: '0' }), 36);
+  assert.equal(parseStrike({ groupItemTitle: 'Above $1,250.50' }), 1250.5);
+  assert.equal(parseStrike({ groupItemTitle: 'Above $0.25' }), 0.25);
+});
+
+test('parseStrike prefers the $-number over a stray year in the question', () => {
+  // No groupItemTitle: must still find $2.10, not 2026.
+  assert.equal(parseStrike({ question: 'Above $2.10 in December 2026?' }), 2.10);
+});
+
+test('parseStrike returns null when there is no number', () => {
+  assert.equal(parseStrike({ groupItemTitle: 'Yes' }), null);
+  assert.equal(parseStrike({}), null);
+});
+
+/* ── Yes probability ────────────────────────────────────────────────────── */
+
+test('parseYesProb decodes the JSON-string prices and clamps to [0,1]', () => {
+  assert.equal(parseYesProb({ outcomes: '["Yes", "No"]', outcomePrices: '["0.505", "0.495"]' }), 0.505);
+  assert.equal(parseYesProb({ outcomes: '["Yes", "No"]', outcomePrices: '["1.4", "0"]' }), 1);
+});
+
+test('parseYesProb resolves Yes by label even when the pair is reversed', () => {
+  // Yes is index 1 here; a blind index-0 read would return the No price.
+  assert.equal(parseYesProb({ outcomes: '["No", "Yes"]', outcomePrices: '["0.3", "0.7"]' }), 0.7);
+});
+
+test('marketVolume prefers volumeNum then volume, else 0', () => {
+  assert.equal(marketVolume({ volumeNum: 12.5 }), 12.5);
+  assert.equal(marketVolume({ volume: '30' }), 30);
+  assert.equal(marketVolume({}), 0);
+});
+
+/* ── ladder cleaning ────────────────────────────────────────────────────── */
+
+test('buildLadder sorts ascending by strike', () => {
+  const l = buildLadder([rung(3.2, 0.4), rung(2.8, 0.8), rung(3.0, 0.6)]);
+  assert.deepEqual(l.map(r => r.K), [2.8, 3.0, 3.2]);
+});
+
+test('buildLadder clamps a crossed rung down to monotone non-increasing', () => {
+  // The $3.0 rung prints 0.9 (above its $2.8 neighbour's 0.8) — book noise.
+  const l = buildLadder([rung(2.8, 0.8), rung(3.0, 0.9), rung(3.2, 0.4)]);
+  assert.deepEqual(l.map(r => r.p), [0.8, 0.8, 0.4]);
+});
+
+test('buildLadder collapses duplicate strikes, keeping the higher-volume rung', () => {
+  const l = buildLadder([rung(3.0, 0.6, { volume: 10 }), rung(3.0, 0.65, { volume: 999 })]);
+  assert.equal(l.length, 1);
+  assert.equal(l[0].p, 0.65);
+  assert.equal(l[0].volume, 999);
+});
+
+/* ── crossings & mean ───────────────────────────────────────────────────── */
+
+test('crossingStrike interpolates the median at p=0.5', () => {
+  // p falls 0.505 → 0.385 as K rises 3.10 → 3.20; p=0.5 sits just inside.
+  const l = [{ K: 3.10, p: 0.505 }, { K: 3.20, p: 0.385 }];
+  const med = crossingStrike(l, 0.5);
+  assert.ok(Math.abs(med - 3.1042) < 1e-3, 'median ≈ 3.104, got ' + med);
+});
+
+test('crossingStrike returns null when the target is not bracketed', () => {
+  const l = [{ K: 2.0, p: 0.9 }, { K: 2.5, p: 0.7 }]; // never reaches 0.25
+  assert.equal(crossingStrike(l, 0.25), null);
+});
+
+test('trapezoidalMean = K_min + Σ (ΔK)·p_i', () => {
+  const l = [{ K: 2.0, p: 1 }, { K: 3.0, p: 0.5 }, { K: 4.0, p: 0 }];
+  // 2 + (3-2)*1 + (4-3)*0.5 = 3.5
+  assert.equal(trapezoidalMean(l), 3.5);
+});
+
+/* ── summarizeLadder: near vs far ───────────────────────────────────────── */
+
+test('a near-month ladder is confident; median and mean agree', () => {
+  // Mirrors the real H100 Dec-2026 ladder (tight, well-bracketed).
+  const markets = [
+    rung(3.50, 0.095), rung(3.40, 0.155), rung(3.30, 0.285), rung(3.20, 0.385),
+    rung(3.10, 0.505), rung(3.00, 0.635), rung(2.90, 0.695), rung(2.80, 0.845),
+    rung(2.70, 0.885), rung(2.60, 0.925), rung(2.50, 0.955), rung(2.40, 0.9665),
+  ];
+  const s = summarizeLadder(buildLadder(markets));
+  assert.ok(s.confident, 'should be confident: ' + s.reason);
+  assert.ok(Math.abs(s.median - 3.10) < 0.02, 'median ≈ 3.10, got ' + s.median);
+  assert.ok(Math.abs(s.mean - s.median) < 0.1, 'mean and median agree near-term');
+  assert.ok(s.p25 < s.median && s.median < s.p75, 'band straddles the median');
+  assert.ok(s.p25 > 2.8 && s.p25 < 2.95, 'p25 ≈ 2.86, got ' + s.p25);
+  assert.ok(s.p75 > 3.25 && s.p75 < 3.40, 'p75 ≈ 3.33, got ' + s.p75);
+});
+
+test('a far-month ladder with mass above the top rung is flagged low-confidence; mean diverges from median', () => {
+  // Mirrors the real H100 Dec-2028 ladder: wide strikes, top rung still ~0.125.
+  const markets = [
+    rung(0.25, 0.885), rung(0.50, 0.82), rung(1.0, 0.72), rung(1.5, 0.63),
+    rung(2.0, 0.49), rung(2.5, 0.40), rung(3.0, 0.33), rung(4.0, 0.27),
+    rung(5.0, 0.23), rung(6.0, 0.20), rung(8.0, 0.17), rung(10.0, 0.15),
+    rung(13.0, 0.125),
+  ];
+  const s = summarizeLadder(buildLadder(markets));
+  assert.equal(s.confident, false, 'top rung still carries mass → not confident');
+  assert.match(s.reason, /mass above top strike|mass below bottom strike/);
+  assert.ok(s.median != null && s.median > 1.5 && s.median < 2.5, 'median robust ≈ low-$2s, got ' + s.median);
+  assert.ok(s.mean > s.median + 0.8, 'mean inflated by the ignored upper tail: ' + s.mean + ' vs ' + s.median);
+});
+
+test('too few rungs → not confident, nulls, no guess', () => {
+  const s = summarizeLadder(buildLadder([rung(3.0, 0.6)]));
+  assert.equal(s.confident, false);
+  assert.equal(s.median, null);
+  assert.equal(s.reason, 'too few strikes');
+});
+
+test('a ladder that never reaches p=0.5 yields a null median, never an extrapolation', () => {
+  // Whole ladder sits above 0.5 → the true median is above the top strike.
+  const markets = [rung(1.0, 0.95), rung(1.5, 0.80), rung(2.0, 0.70), rung(2.5, 0.60)];
+  const s = summarizeLadder(buildLadder(markets));
+  assert.equal(s.median, null);
+  assert.equal(s.confident, false);
+  assert.match(s.reason, /median not bracketed/);
+});
+
+/* ── month enumeration & slugs ──────────────────────────────────────────── */
+
+test('enumerateMonths spans inclusive across a year boundary', () => {
+  const ms = enumerateMonths(2026, 11, 2028, 12);
+  assert.deepEqual(ms[0], { year: 2026, month: 11 });
+  assert.deepEqual(ms[ms.length - 1], { year: 2028, month: 12 });
+  assert.equal(ms.length, 26); // Nov 2026 .. Dec 2028
+});
+
+test('forwardSlug / monthEndDate / monthId / monthLabel match the real patterns', () => {
+  assert.equal(forwardSlug('h100', 2027, 1), 'h100-average-rental-price-in-january-2027');
+  assert.equal(forwardSlug('b200', 2026, 12), 'b200-average-rental-price-in-december-2026');
+  assert.equal(monthEndDate(2026, 12), '2026-12-31');
+  assert.equal(monthEndDate(2028, 2), '2028-02-29'); // leap year
+  assert.equal(monthId(2027, 3), '2027-03');
+  assert.equal(monthLabel(2028, 12), 'Dec 2028');
+});
+
+/* ── Ornn normalization ─────────────────────────────────────────────────── */
+
+test('spotFromOrnnLatest picks the right gpu_type and date', () => {
+  const latest = {
+    success: true, date: '2026-11-28T05:00:00.000Z',
+    data: [
+      { gpu_type: 'H100 SXM', region: 'global', index_value: 3.13, date: '2026-11-28T05:00:00.000Z' },
+      { gpu_type: 'H200', region: 'global', index_value: 7.13, date: '2026-11-28T05:00:00.000Z' },
+    ],
+  };
+  assert.deepEqual(spotFromOrnnLatest(latest, 'H100 SXM'), { date: '2026-11-28', value: 3.13 });
+  assert.equal(spotFromOrnnLatest(latest, 'B300'), null);
+});
+
+test('historyFromOrnn normalizes and sorts oldest-first', () => {
+  const h = historyFromOrnn({
+    data: [
+      { timestamp: '2026-09-02T04:00:00.000Z', index_value: 2.92 },
+      { timestamp: '2026-09-01T04:00:00.000Z', index_value: 2.82 },
+    ],
+  });
+  assert.deepEqual(h, [{ date: '2026-09-01', value: 2.82 }, { date: '2026-09-02', value: 2.92 }]);
+});
+
+/* ── full assembly ──────────────────────────────────────────────────────── */
+
+test('computeForwardCurve assembles spot + history + forward and records skips', () => {
+  const near = [
+    rung(3.50, 0.095), rung(3.30, 0.285), rung(3.10, 0.505), rung(2.90, 0.695),
+    rung(2.70, 0.885), rung(2.50, 0.955),
+  ];
+  const out = computeForwardCurve({
+    gpu: 'H100',
+    ornnLatest: { date: '2026-11-28', data: [{ gpu_type: 'H100 SXM', index_value: 3.13, date: '2026-11-28' }] },
+    ornnHistory: { data: [{ timestamp: '2026-09-01', index_value: 2.82 }] },
+    events: [
+      { year: 2026, month: 12, slug: 'h100-average-rental-price-in-december-2026', event: { markets: near } },
+      { year: 2027, month: 1, slug: 'h100-average-rental-price-in-january-2027', event: null }, // 404
+    ],
+    now: new Date('2026-11-30T00:00:00Z'),
+  });
+  assert.equal(out.gpu, 'H100');
+  assert.equal(out.label, 'Nvidia H100');
+  assert.deepEqual(out.spot, { date: '2026-11-28', value: 3.13 });
+  assert.equal(out.history.length, 1);
+  assert.equal(out.forward.length, 1, 'the 404 month is skipped, not invented');
+  assert.equal(out.monthsListed, 1, 'only the listed month counts; the 404 is normal sparsity, not a warning');
+  assert.equal(out.forward[0].month, '2026-12');
+  assert.equal(out.forward[0].date, '2026-12-31');
+  assert.ok(out.forward[0].median > 3.0 && out.forward[0].median < 3.2);
+  assert.ok(!out.warnings.some(w => /skipped/.test(w)), 'sparse/missing months must not be warnings');
+});
+
+test('computeForwardCurve warns, never throws, when both sources are empty', () => {
+  const out = computeForwardCurve({
+    gpu: 'B300', ornnLatest: null, ornnHistory: null, events: [], now: new Date('2026-11-30T00:00:00Z'),
+  });
+  assert.equal(out.spot, null);
+  assert.deepEqual(out.history, []);
+  assert.deepEqual(out.forward, []);
+  assert.ok(out.warnings.length >= 2);
+});
