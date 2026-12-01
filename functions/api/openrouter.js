@@ -51,7 +51,7 @@
 
 import { fetchModelUsage } from './_openrouter-rankings.js';
 
-const FIRECRAWL_API_KEY = 'fc-203d41c5b1984cdabee2a7564572efea';
+// FIRECRAWL_API_KEY is read from the environment (Cloudflare Pages secret) at request time.
 const FIRECRAWL_BASE    = 'https://api.firecrawl.dev/v1';
 
 /**
@@ -146,7 +146,7 @@ export async function onRequestOptions() {
 }
 
 /* ─── GET ──────────────────────────────────────────────────── */
-export async function onRequestGet({ request }) {
+export async function onRequestGet({ request, env }) {
   const url    = new URL(request.url);
 
   const view   = url.searchParams.get('view') || 'week';
@@ -164,7 +164,7 @@ export async function onRequestGet({ request }) {
   }
 
   /* Scrape */
-  const result = await scrapeRankings(orUrl);
+  const result = await scrapeRankings(orUrl, env);
 
   if (!result.ok) {
     /* Return stale on error if available */
@@ -215,7 +215,7 @@ export async function onRequestGet({ request }) {
  * passes through validateModelRows(), so a fallback that lands on Apps again
  * fails loudly instead of being stored.
  */
-async function scrapeRankings(targetUrl) {
+async function scrapeRankings(targetUrl, env) {
   /* ── Attempt 0: OpenRouter's JSON rankings API ─────────────── */
   try {
     const view = targetUrl.includes('view=month') ? 'month' : 'week';
@@ -246,7 +246,7 @@ async function scrapeRankings(targetUrl) {
     const extRes = await fetch(FIRECRAWL_BASE + '/extract', {
       method: 'POST',
       headers: {
-        'Authorization': 'Bearer ' + FIRECRAWL_API_KEY,
+        'Authorization': 'Bearer ' + env.FIRECRAWL_API_KEY,
         'Content-Type':  'application/json'
       },
       body: JSON.stringify({
@@ -303,7 +303,7 @@ async function scrapeRankings(targetUrl) {
     const scrRes = await fetch(FIRECRAWL_BASE + '/scrape', {
       method: 'POST',
       headers: {
-        'Authorization': 'Bearer ' + FIRECRAWL_API_KEY,
+        'Authorization': 'Bearer ' + env.FIRECRAWL_API_KEY,
         'Content-Type':  'application/json'
       },
       body: JSON.stringify({
