@@ -27,6 +27,12 @@ import {
   spotFromOrnnLatest,
   historyFromOrnn,
   computeForwardCurve,
+  seriesSlug,
+  parseForwardSlug,
+  eventsFromSeries,
+  pruneExpiredMonths,
+  fallbackHorizon,
+  currentMonthId,
 } from '../_forward-curve.js';
 
 /** A rung in Polymarket's wire shape: strike in the title, prices JSON-encoded. */
@@ -186,6 +192,63 @@ test('forwardSlug / monthEndDate / monthId / monthLabel match the real patterns'
   assert.equal(monthEndDate(2028, 2), '2028-02-29'); // leap year
   assert.equal(monthId(2027, 3), '2027-03');
   assert.equal(monthLabel(2028, 12), 'Dec 2028');
+});
+
+/* ── series discovery (no fixed end date) ───────────────────────────────── */
+
+test('seriesSlug / parseForwardSlug read the real Polymarket patterns, strictly', () => {
+  assert.equal(seriesSlug('h100'), 'h100-average-rental-price');
+  assert.deepEqual(parseForwardSlug('h100', 'h100-average-rental-price-in-december-2028'), { year: 2028, month: 12 });
+  assert.deepEqual(parseForwardSlug('b300', 'b300-average-rental-price-in-march-2031'), { year: 2031, month: 3 });
+  assert.equal(parseForwardSlug('h100', 'h200-average-rental-price-in-december-2028'), null, 'another GPU');
+  assert.equal(parseForwardSlug('h100', 'h100-average-rental-price-in-q4-2028'), null, 'not a month');
+  assert.equal(parseForwardSlug('h100', 'h100-average-rental-price-in-december-2028-extra'), null);
+  assert.equal(parseForwardSlug('h100', null), null);
+});
+
+test('eventsFromSeries keeps current+future months of this GPU, oldest first, one per month', () => {
+  const now = new Date('2027-03-15T00:00:00Z');
+  const ev = (slug, extra = {}) => ({ slug, closed: false, markets: [{}, {}], ...extra });
+  const out = eventsFromSeries('h100', [
+    ev('h100-average-rental-price-in-december-2030'),            // far: kept (no fixed end)
+    ev('h100-average-rental-price-in-march-2027'),               // current: kept
+    ev('h100-average-rental-price-in-february-2027'),            // ended: dropped
+    ev('h100-average-rental-price-in-june-2027', { closed: true }), // closed: dropped
+    ev('h200-average-rental-price-in-june-2027'),                // other GPU: dropped
+    ev('h100-average-rental-price-in-september-2027'),
+    ev('h100-average-rental-price-in-september-2027', { markets: [{}, {}, {}] }), // dup: more rungs wins
+    null,
+  ], now);
+  assert.deepEqual(out.map(e => monthId(e.year, e.month)), ['2027-03', '2027-09', '2030-12']);
+  assert.equal(out[1].event.markets.length, 3);
+  assert.deepEqual(eventsFromSeries('h100', null, now), []);
+});
+
+test('pruneExpiredMonths drops months that have ended since a copy was made', () => {
+  const fwd = [{ month: '2026-12' }, { month: '2027-01' }, { month: '2028-12' }];
+  assert.deepEqual(pruneExpiredMonths(fwd, new Date('2027-01-02T00:00:00Z')).map(f => f.month), ['2027-01', '2028-12']);
+  assert.deepEqual(pruneExpiredMonths(null, new Date()), []);
+});
+
+test('the fallback horizon rolls with the clock instead of stopping at 2028', () => {
+  assert.deepEqual(fallbackHorizon(new Date('2026-12-03T00:00:00Z')), { year: 2028, month: 12 });
+  assert.deepEqual(fallbackHorizon(new Date('2029-06-01T00:00:00Z')), { year: 2031, month: 12 });
+  assert.equal(currentMonthId(new Date('2029-06-30T23:59:59Z')), '2029-06');
+  // Worst case is January: 36 slugs, inside the Workers subrequest budget.
+  const end = fallbackHorizon(new Date('2027-01-01T00:00:00Z'));
+  assert.equal(enumerateMonths(2027, 1, end.year, end.month).length, 36);
+});
+
+test('computeForwardCurve returns months oldest-first whatever order they arrive in', () => {
+  const near = [rung(3.50, 0.095), rung(3.10, 0.505), rung(2.70, 0.885), rung(2.50, 0.955)];
+  const out = computeForwardCurve({
+    gpu: 'H100', ornnEnabled: false, now: new Date('2026-12-01T00:00:00Z'),
+    events: [
+      { year: 2028, month: 12, event: { markets: near } },
+      { year: 2026, month: 12, event: { markets: near } },
+    ],
+  });
+  assert.deepEqual(out.forward.map(f => f.month), ['2026-12', '2028-12']);
 });
 
 /* ── Ornn normalization ─────────────────────────────────────────────────── */

@@ -1951,7 +1951,7 @@ function GPUHardwarePricingTab(){
         {[
           {id:"financial",label:"Financial Correlation",sub:"period averages · QoQ · YoY"},
           {id:"infra",    label:"Infra Monitoring",     sub:(listingOld?"last captured pricing":"live pricing")+" · quarter-close · operational history"},
-          {id:"forward",  label:"Compute Forward Curve", sub:"market-implied · spot → Dec 2028"},
+          {id:"forward",  label:"Compute Forward Curve", sub:"market-implied · Polymarket odds"},
         ].map(t=>{
           const active=gpuSubtab===t.id;
           return(
@@ -2015,7 +2015,8 @@ function GPUFinancialSubtab({fHist,fHistErr}){
    SUBTAB: Compute Forward Curve (market-implied lens)
    - GPU selector (H100 / H200 / B200 / B300)
    - Ornn OCPI settled spot + 3-mo history (solid) sweeping into the
-     Polymarket-implied forward path to Dec 2028 (dashed median), with a
+     Polymarket-implied forward path to the furthest month Polymarket lists
+     (Dec 2028 as of late 2026; it rolls forward on its own) (dashed median), with a
      p25–p75 likely-range band. Everything is fetched + computed server-side by
      /api/gpu-forward-curve; the forward is MARKET-IMPLIED, not a guarantee, and
      low-confidence (thin far-month) points are drawn distinctly, never invented.
@@ -2025,6 +2026,16 @@ const FWD_SPOT_COLOR="#111827";   // real settled index
 const FWD_IMPLIED_COLOR="#2563eb"; // market-implied forward
 
 function fwdMoney(v,dp=2){return v==null||!isFinite(v)?"—":"$"+Number(v).toFixed(dp);}
+// "YYYY-MM" of the current UTC month. A month before it has ended and is no
+// longer a forward price, whatever copy of the curve (edge, browser, last-good)
+// still carries it.
+function fwdCurMonth(){const d=new Date();return d.getUTCFullYear()+"-"+String(d.getUTCMonth()+1).padStart(2,"0");}
+function fwdWhen(iso){
+  const t=Date.parse(iso||"");
+  if(!isFinite(t))return null;
+  const d=new Date(t);
+  return d.toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric",timeZone:"UTC"})+", "+String(d.getUTCHours()).padStart(2,"0")+":"+String(d.getUTCMinutes()).padStart(2,"0")+" UTC";
+}
 function fwdVol(v){
   if(v==null||!isFinite(v)||v<=0)return "—";
   if(v>=1e9)return "$"+(v/1e9).toFixed(1)+"B";
@@ -2268,7 +2279,7 @@ function GPUForwardCurveSubtab(){
       .then(r=>r.ok?r.json():Promise.reject(r.status))
       .then(j=>{
         if(cancelled)return;
-        if(j&&j.gpu){loaded.current[gpu]=true;setData(j);setErr(false);if(j.stale)health.fail();else health.ok();}
+        if(j&&j.gpu){loaded.current[gpu]=true;setData(j);setErr(false);if(j.stale||j.partial)health.fail();else health.ok();}
         else{health.fail();if(!bg)setErr(true);}
       })
       .catch(()=>{if(cancelled)return;health.fail();if(!bg)setErr(true);});
@@ -2276,7 +2287,10 @@ function GPUForwardCurveSubtab(){
   },[gpu,dataTick]);
 
   const showing=data&&data.gpu===gpu;
-  const fwd=showing?((data.forward||[]).filter(f=>f.median!=null)):[];
+  // Months that have already ended are dropped before anything reads the curve.
+  const cur=fwdCurMonth();
+  const curve=showing?{...data,forward:(data.forward||[]).filter(f=>!f.month||f.month>=cur)}:null;
+  const fwd=showing?(curve.forward.filter(f=>f.median!=null)):[];
   const first=fwd.length?fwd[0]:null;
   const last=fwd.length?fwd[fwd.length-1]:null;
   const gated=showing&&data.ornnGated===true;
@@ -2329,7 +2343,7 @@ function GPUForwardCurveSubtab(){
               ? <KBox label="Spot · Ornn OCPI" value="licensing pending" sub="omitted until data licence is in place" bg="#f3f4f6" fg="#9ca3af"/>
               : <KBox label="Spot · Ornn OCPI" value={fwdMoney(spotVal)} sub={(data.spot?data.spot.date:"—")+" · settled $/GPU-hr"} bg="#f3f4f6" fg="#111827"/>}
             <KBox label={last?("Implied "+last.label+" · median"):"Implied · median"} value={last?fwdMoney(last.median):"—"} sub={last?(last.confident?"middle-50% "+fwdMoney(last.p25)+"–"+fwdMoney(last.p75):"thin liquidity · range "+fwdMoney(last.p25)+"–"+fwdMoney(last.p75)):"—"} bg="#eff6ff" fg={FWD_IMPLIED_COLOR}/>
-            <KBox label="Implied move to end-2028" value={changePct==null?"—":(changePct>0?"+":"")+changePct.toFixed(0)+"%"} sub={last?((gated?(first?first.label:"near"):"spot")+" → "+last.label+" (median)"):"—"} bg={changePct!=null&&changePct<0?"#f0fdf4":"#fef2f2"} fg={changePct!=null&&changePct<0?"#059669":"#dc2626"}/>
+            <KBox label={"Implied move to "+(last?last.label:"furthest month")} value={changePct==null?"—":(changePct>0?"+":"")+changePct.toFixed(0)+"%"} sub={last?((gated?(first?first.label:"near"):"spot")+" → "+last.label+" (median)"):"—"} bg={changePct!=null&&changePct<0?"#f0fdf4":"#fef2f2"} fg={changePct!=null&&changePct<0?"#059669":"#dc2626"}/>
           </div>
           {/* Chart / Table */}
           <div style={{...S.card,padding:"12px 14px 10px"}}>
@@ -2347,12 +2361,14 @@ function GPUForwardCurveSubtab(){
                 })}
               </div>
             </div>
-            {data.stale&&(
+            {(data.stale||data.partial)&&(
               <div style={{fontSize:10,color:"#92400e",background:"#fffbeb",border:"0.5px solid #fde68a",borderRadius:6,padding:"5px 8px",marginBottom:8}}>
-                Showing last-good data — a live source was unreachable on the latest refresh.
+                {data.stale
+                  ? <>Showing the last good data{fwdWhen(data.asOf)?<> from <b>{fwdWhen(data.asOf)}</b></>:null} — Polymarket could not be reached on the latest refresh. Retrying automatically.</>
+                  : <>Some months could not be loaded on the latest refresh — showing the ones that did. Retrying automatically.</>}
               </div>
             )}
-            {view==="chart"?<ForwardCurveChart data={data}/>:<ForwardCurveTable data={data}/>}
+            {view==="chart"?<ForwardCurveChart data={curve}/>:<ForwardCurveTable data={curve}/>}
             {/* Legend — chart view only */}
             {view==="chart"&&(
             <div style={{display:"flex",flexWrap:"wrap",gap:"6px 16px",marginTop:10,fontSize:10.5,color:"#374151"}}>

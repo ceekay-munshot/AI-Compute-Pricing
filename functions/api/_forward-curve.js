@@ -8,7 +8,9 @@
  * strike K — i.e. the ladder IS a sampled survival function of the settlement
  * price S. Aggregating one month's ladder into a single number gives the
  * "Polymarket-implied Rental Price" (PIRP) for that month; the strip of monthly
- * PIRPs out to Dec 2028 is the implied forward curve — a yield curve for compute.
+ * PIRPs out to the furthest month Polymarket lists (Dec 2028 as of late 2026,
+ * rolling forward as new months are listed) is the implied forward curve — a
+ * yield curve for compute.
  *
  * WHY THIS FILE EXPORTS NO onRequest HANDLER
  * Same reason as _edge-cache.js / _gpu-price-basis.js: a leading underscore does
@@ -48,9 +50,31 @@ export const GPU_MAP = {
 
 export const FORWARD_GPUS = Object.keys(GPU_MAP);
 
-/** The last month the markets are listed out to. */
-export const CURVE_END_YEAR = 2028;
-export const CURVE_END_MONTH = 12;
+/**
+ * NO FIXED END DATE. The months come from Polymarket's own listing (the GPU's
+ * series, see eventsFromSeries), so a month Polymarket adds later — Dec 2029,
+ * Dec 2030 — appears on its own, and the curve keeps rolling forward as time
+ * passes. A hard-coded "Dec 2028" end would have emptied the curve in 2029.
+ *
+ * FALLBACK_HORIZON_YEARS only bounds the slow per-slug fallback, used when the
+ * series listing cannot be read: it probes from the current month through
+ * December of (current year + this many years). Two years keeps the probe at
+ * ≤ 36 slugs, inside the Workers subrequest budget, and still reaches every
+ * month Polymarket lists today.
+ */
+export const FALLBACK_HORIZON_YEARS = 2;
+
+/** The last {year, month} the per-slug fallback probes, relative to `now`. */
+export function fallbackHorizon(now) {
+  const d = now || new Date();
+  return { year: d.getUTCFullYear() + FALLBACK_HORIZON_YEARS, month: 12 };
+}
+
+/** "YYYY-MM" of the month `now` falls in (UTC). */
+export function currentMonthId(now) {
+  const d = now || new Date();
+  return monthId(d.getUTCFullYear(), d.getUTCMonth() + 1);
+}
 
 /**
  * Confidence thresholds. A month is `confident` only when its ladder brackets
@@ -264,7 +288,8 @@ export function summarizeLadder(ladder, opts = {}) {
 
 /**
  * Every {year, month} from a start month through an end month, inclusive. Used
- * to enumerate the Polymarket slugs from the current month out to Dec 2028.
+ * by the per-slug fallback to enumerate slugs from the current month out to
+ * fallbackHorizon().
  */
 export function enumerateMonths(startYear, startMonth, endYear, endMonth) {
   const out = [];
@@ -284,6 +309,67 @@ export function enumerateMonths(startYear, startMonth, endYear, endMonth) {
 /** The Polymarket event slug for a GPU and month. */
 export function forwardSlug(pmToken, year, month) {
   return `${pmToken}-average-rental-price-in-${MONTH_NAMES[month]}-${year}`;
+}
+
+/**
+ * The Polymarket series every monthly event for a GPU belongs to
+ * ("h100-average-rental-price"). One Gamma query on it lists every open month
+ * at once — however far out Polymarket has listed — instead of guessing slugs.
+ */
+export function seriesSlug(pmToken) {
+  return `${pmToken}-average-rental-price`;
+}
+
+/**
+ * The {year, month} a monthly event slug names, or null when the slug is not
+ * this GPU's monthly pattern. Strict on purpose: a series could one day carry a
+ * differently-shaped event, and it must not be read as a month.
+ */
+export function parseForwardSlug(pmToken, slug) {
+  if (typeof slug !== 'string') return null;
+  const m = /^([a-z0-9]+)-average-rental-price-in-([a-z]+)-(\d{4})$/.exec(slug.trim().toLowerCase());
+  if (!m || m[1] !== String(pmToken).toLowerCase()) return null;
+  const month = MONTH_NAMES.indexOf(m[2]);
+  if (month < 1) return null;
+  return { year: Number(m[3]), month };
+}
+
+/**
+ * Turn a Gamma `/events?series_slug=…` listing into the `events` input that
+ * computeForwardCurve takes — `[{year, month, slug, event}]`, oldest first.
+ *   - keeps only this GPU's monthly slugs (parseForwardSlug);
+ *   - drops closed events, and months before the current one: a past month that
+ *     is still awaiting resolution is settled history, not a forward price;
+ *   - one event per month (the one with the most rungs, should Polymarket ever
+ *     list two).
+ */
+export function eventsFromSeries(pmToken, list, now) {
+  if (!Array.isArray(list)) return [];
+  const cur = currentMonthId(now);
+  const byMonth = new Map();
+  for (const ev of list) {
+    if (!ev || ev.closed === true) continue;
+    const ym = parseForwardSlug(pmToken, ev.slug);
+    if (!ym) continue;
+    const id = monthId(ym.year, ym.month);
+    if (id < cur) continue;
+    const prev = byMonth.get(id);
+    const n = Array.isArray(ev.markets) ? ev.markets.length : 0;
+    const pn = prev && Array.isArray(prev.event.markets) ? prev.event.markets.length : -1;
+    if (!prev || n > pn) byMonth.set(id, { year: ym.year, month: ym.month, slug: ev.slug, event: ev });
+  }
+  return [...byMonth.keys()].sort().map(k => byMonth.get(k));
+}
+
+/**
+ * Drop forward months that have already ended. Used when an older copy is
+ * served (the last-good fallback): a month that was "forward" when the copy
+ * was made but is now in the past must not still be drawn as a forecast.
+ */
+export function pruneExpiredMonths(forward, now) {
+  if (!Array.isArray(forward)) return [];
+  const cur = currentMonthId(now);
+  return forward.filter(f => f && typeof f.month === 'string' && f.month >= cur);
 }
 
 /** "Dec 2026" — the human label for a {year, month}. */
@@ -384,6 +470,9 @@ export function computeForwardCurve({ gpu, ornnLatest, ornnHistory, events, now,
       reason: s.reason,
     });
   }
+  // Oldest first, whatever order the listing arrived in — the chart and the
+  // "first → last" move both read the array positionally.
+  forward.sort((a, b) => (a.month < b.month ? -1 : a.month > b.month ? 1 : 0));
   if (listed && !forward.some(f => f.median != null)) {
     warnings.push('Polymarket months are listed but none resolved to a plottable implied price');
   } else if (!listed) {
