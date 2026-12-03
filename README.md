@@ -22,7 +22,7 @@ signal, plus the *Quality / Value Scatter* subtab.
 
 **GPU Hardware Pricing** — `$/GPU-hour` month-on-month by GPU model, with three
 subtabs: *Financial Correlation*, *Infra Monitoring* and *Compute Forward Curve*
-(the Polymarket-implied forward path to Dec 2028 — see
+(the Polymarket-implied forward path to the furthest listed month — see
 [Divergence from google-dash](#divergence-from-google-dash)).
 
 The GPU table's **$/kW-hr** column is the hourly price divided by the card's rated
@@ -141,12 +141,19 @@ repo has deliberately moved first, and they are all presentation:
 - **The Compute Forward Curve subtab** on GPU Hardware Pricing. google-dash has
   no such view. It reproduces Polymarket's implied forward curve for Nvidia GPU
   rental: the market-implied monthly path for the OCPI settlement price out to
-  Dec 2028, per GPU (H100 / H200 / B200 / B300), with a middle-50% likely-range
-  band. `/api/gpu-forward-curve` fetches the Polymarket Gamma ladders server-
-  side, aggregates each month's "Above $X" odds into a Polymarket-implied Rental
-  Price (median where the ladder brackets it; thin far-months flagged
-  low-confidence, never extrapolated), and edge-caches the result (~1h) with a
-  24h last-good fail-soft copy — never KV, never fabricated. The plotted value
+  the furthest month Polymarket lists (Dec 2028 as of late 2026), per GPU
+  (H100 / H200 / B200 / B300), with a middle-50% likely-range band. There is no
+  fixed end date: `/api/gpu-forward-curve` reads every open month of the GPU's
+  Polymarket series in one Gamma request (`/events?series_slug=…&closed=false`,
+  retried once), so months Polymarket adds later appear on their own and ended
+  months drop off; it falls back to probing one slug per month (current month →
+  December two years out) only if that listing fails. Each month's "Above $X"
+  odds become a Polymarket-implied Rental Price (median where the ladder
+  brackets it; thin far-months flagged low-confidence, never extrapolated). The
+  result is edge-cached (~1h) with a 7-day last-good fail-soft copy, served
+  with its original date (`stale`) and with ended months pruned; a fresh answer
+  missing some months is flagged `partial`, not passed off as last-good —
+  never KV, never fabricated. The plotted value
   is the **median**, matching Polymarket's own display; the trapezoidal mean is
   computed too but is unreliable once the top rung still carries mass, so it is
   not the line. The maths live in `functions/api/_forward-curve.js` and are unit-

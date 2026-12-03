@@ -13,10 +13,15 @@
  *      Ornn's prose, not the JSON). The Polymarket markets settle on THIS index,
  *      so spot and forward share one underlying series.
  *   B) Polymarket Gamma (https://gamma-api.polymarket.com) — one event per GPU
- *      per month, each a ladder of binary "Above $X" markets. We enumerate the
- *      slugs from the current month through Dec 2028 and aggregate each ladder
- *      into a Polymarket-implied Rental Price (PIRP). See _forward-curve.js for
- *      the maths and why the median is the plotted value.
+ *      per month, each a ladder of binary "Above $X" markets. ONE request per
+ *      GPU lists every open month of the GPU's series
+ *      (/events?series_slug=h100-average-rental-price&closed=false), so the
+ *      curve covers whatever months Polymarket lists — Dec 2028 today, later
+ *      months as they are added — with no end date coded here. Only if that
+ *      listing cannot be read do we fall back to guessing one slug per month
+ *      (current month → December two years out). Each month's ladder becomes a
+ *      Polymarket-implied Rental Price (PIRP). See _forward-curve.js for the
+ *      maths and why the median is the plotted value.
  *
  * Response:
  *   { gpu, label, asOf,
@@ -26,7 +31,9 @@
  *                  volume, nStrikes, confident, reason } ],
  *     sources: ["Ornn Data — OCPI", "Polymarket"],
  *     warnings: [ ... ],
- *     stale:   true | undefined }                   // served from last-good cache
+ *     checkedAt: ISO,      // when this response last tried the upstreams
+ *     stale:   true | undefined,  // an older last-good copy; asOf says how old
+ *     partial: true | undefined } // fresh, but some months could not be read
  *
  * ORNN DATA IS GATED OFF BY DEFAULT — LICENSING
  * Ornn's Terms of Use (data.ornn.com/terms) grant only internal/personal use
@@ -44,21 +51,25 @@
  * CACHING — EDGE ONLY, NEVER KV
  * google-dash is the sole writer of HISTORY_KV; this repo must never write it.
  * Responses are cached at the edge (~1h) via withEdgeCache, and a healthy
- * payload is also stashed under a schema-versioned last-good key (~24h). On any
- * upstream failure the handler serves that last-good copy with stale:true and a
- * warning, marked no-store so the next request retries. Nothing is fabricated:
- * a month with no bracketable median comes back with median:null and is not
- * plotted.
+ * payload is also stashed under a schema-versioned last-good key (7 days). On
+ * any upstream failure the handler serves that last-good copy with stale:true,
+ * its ORIGINAL asOf (so the reader sees how old it is) and any months that have
+ * since ended dropped; it is marked no-store so the next request retries. With
+ * no last-good copy, whatever did load is served with partial:true — never
+ * labelled as a last-good copy it is not. Nothing is fabricated: a month with no
+ * bracketable median comes back with median:null and is not plotted.
  */
 
 import { withEdgeCache, schemaCacheKey } from './_edge-cache.js';
 import {
   GPU_MAP,
   FORWARD_GPUS,
-  CURVE_END_YEAR,
-  CURVE_END_MONTH,
   enumerateMonths,
+  fallbackHorizon,
   forwardSlug,
+  seriesSlug,
+  eventsFromSeries,
+  pruneExpiredMonths,
   computeForwardCurve,
 } from './_forward-curve.js';
 
@@ -77,9 +88,18 @@ const FETCH_HEADERS = { 'Accept': 'application/json', 'User-Agent': 'ai-compute-
 
 const EDGE_TTL = 3600;     // edge lifetime, seconds (~1h) — bounds the fan-out
 const BROWSER_TTL = 300;   // reader max-age, seconds
-const LAST_GOOD_TTL = 86400; // last-good copy kept a day as the fail-soft source
+// The last-good copy is kept a week. A forward curve a few days old, shown
+// with its date, is far more useful than a blank chart while Polymarket is
+// unreachable; months that end in the meantime are pruned before it is served.
+const LAST_GOOD_TTL = 7 * 86400;
 const FETCH_TIMEOUT_MS = 10000;
 const CONCURRENCY = 8;
+// Gamma pages /events at 50 (above 50 it insists on gzip). A series holds one
+// event per listed month — ~8 today — so one page is the norm; the cap only
+// stops a runaway loop.
+const SERIES_PAGE = 50;
+const SERIES_MAX_PAGES = 4;
+const RETRY_DELAY_MS = 400;
 
 function jsonResp(data, status = 200, cache = `public, max-age=${BROWSER_TTL}, s-maxage=${EDGE_TTL}`) {
   return new Response(JSON.stringify(data), {
@@ -106,6 +126,43 @@ async function fetchJson(url, timeoutMs = FETCH_TIMEOUT_MS) {
   if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
   const json = await res.json();
   return { status: res.status, json };
+}
+
+/**
+ * fetchJson with retries on a thrown error (network, timeout, 5xx/429). A 404
+ * is an answer, not a failure, so it is never retried. One blip on a single
+ * request used to mark the whole curve degraded; a retry absorbs it.
+ */
+async function fetchJsonRetry(url, attempts = 2) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fetchJson(url);
+    } catch (e) {
+      lastErr = e;
+      if (i < attempts - 1) await new Promise(r => setTimeout(r, RETRY_DELAY_MS * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Every open event in the GPU's Polymarket series, across pages. Throws when the
+ * listing cannot be read, so the caller can fall back to per-slug probing.
+ */
+async function fetchSeriesEvents(pmToken) {
+  const all = [];
+  for (let page = 0; page < SERIES_MAX_PAGES; page++) {
+    const url = `${GAMMA_BASE}/events?series_slug=${encodeURIComponent(seriesSlug(pmToken))}` +
+      `&closed=false&limit=${SERIES_PAGE}&offset=${page * SERIES_PAGE}`;
+    const { status, json } = await fetchJsonRetry(url);
+    if (status === 404) break;
+    const rows = Array.isArray(json) ? json : (json && Array.isArray(json.data) ? json.data : null);
+    if (!rows) throw new Error('unexpected Gamma series payload');
+    all.push(...rows);
+    if (rows.length < SERIES_PAGE) break;
+  }
+  return all;
 }
 
 /** Fetch one Polymarket event by slug, tolerating 404 / empty-array / failure. */
@@ -149,19 +206,36 @@ function ornnEnabledFrom(env) {
   return ['1', 'true', 'yes', 'on'].includes(String(v).trim().toLowerCase());
 }
 
+/**
+ * The months to plot, as computeForwardCurve's `events` input, plus how many
+ * could not be read. Series listing first (one request, no horizon); per-slug
+ * probing only when the listing fails or comes back empty.
+ */
+async function loadEvents(pmToken, now) {
+  try {
+    const listed = eventsFromSeries(pmToken, await fetchSeriesEvents(pmToken), now);
+    if (listed.length) return { events: listed, failedMonths: 0, discovery: 'series' };
+  } catch {
+    // fall through to the per-slug probe
+  }
+  const end = fallbackHorizon(now);
+  const months = enumerateMonths(now.getUTCFullYear(), now.getUTCMonth() + 1, end.year, end.month);
+  // Single attempt per slug: up to 36 slugs, and Workers caps subrequests per
+  // invocation, so a retry here could cost more than it saves.
+  const events = await mapLimit(months, CONCURRENCY, m => fetchEvent(m.year, m.month, pmToken));
+  return { events, failedMonths: events.filter(e => e.failed).length, discovery: 'slug' };
+}
+
 async function buildPayload(context, gpu) {
   const map = GPU_MAP[gpu];
   const now = new Date();
-  const startYear = now.getUTCFullYear();
-  const startMonth = now.getUTCMonth() + 1;
-  const months = enumerateMonths(startYear, startMonth, CURVE_END_YEAR, CURVE_END_MONTH);
 
   const ornnEnabled = ornnEnabledFrom(context.env);
 
   // Polymarket ladders always; Ornn ONLY when licensed — we must not even fetch
   // or cache Ornn's API without an agreement (their §3 forbids the collection
   // itself, not only the display).
-  const eventsP = mapLimit(months, CONCURRENCY, m => fetchEvent(m.year, m.month, map.pm));
+  const eventsP = loadEvents(map.pm, now);
   const ornnLatestP = ornnEnabled
     ? fetchJson(`${ORNN_BASE}/daily-index/all`).then(r => r.json).catch(() => null)
     : Promise.resolve(null);
@@ -169,9 +243,12 @@ async function buildPayload(context, gpu) {
     ? fetchJson(`${ORNN_BASE}/gpu/${encodeURIComponent(map.ornn)}/index-history`).then(r => r.json).catch(() => null)
     : Promise.resolve(null);
 
-  const [ornnLatest, ornnHistory, events] = await Promise.all([ornnLatestP, ornnHistoryP, eventsP]);
+  const [ornnLatest, ornnHistory, loaded] = await Promise.all([ornnLatestP, ornnHistoryP, eventsP]);
+  const { events, failedMonths, discovery } = loaded;
 
   const payload = computeForwardCurve({ gpu, ornnLatest, ornnHistory, events, now, ornnEnabled });
+  payload.checkedAt = payload.asOf;
+  payload.discovery = discovery;
   payload.ornnGated = !ornnEnabled;
   payload.sources = ornnEnabled ? ['Ornn Data — OCPI', 'Polymarket'] : ['Polymarket'];
   if (payload.spot) payload.spot.source = 'Ornn OCPI';
@@ -179,7 +256,6 @@ async function buildPayload(context, gpu) {
     payload.notice = 'Ornn OCPI spot index omitted — pending a data-licensing agreement. The implied forward is derived from Polymarket prediction-market odds.';
   }
 
-  const failedMonths = events.filter(e => e.failed).length;
   if (failedMonths) {
     payload.warnings.push(`${failedMonths} Polymarket month(s) could not be fetched`);
   }
@@ -206,22 +282,31 @@ async function buildPayload(context, gpu) {
   const prior = await cache.match(lastGoodKey);
   if (prior) {
     const priorJson = await prior.json();
-    priorJson.stale = true;
-    priorJson.warnings = [
-      'served from last-good cache: ' +
-        (!payload.spot ? 'Ornn spot unavailable; ' : '') +
-        (!hasForward ? 'no live Polymarket prices; ' : '') +
-        (failedMonths ? failedMonths + ' month(s) unreadable; ' : ''),
-      ...(priorJson.warnings || []),
-    ];
-    priorJson.asOf = payload.asOf; // when we tried, not when the cache was made
-    // no-store so we do not pin a degraded/stale answer at the edge for an hour.
-    return jsonResp(priorJson, 200, 'no-store');
+    // A month that has ended since the copy was made is no longer a forward
+    // price; drop it rather than draw the past as a forecast.
+    priorJson.forward = pruneExpiredMonths(priorJson.forward, now);
+    if (priorJson.forward.some(f => f.median != null)) {
+      priorJson.stale = true;
+      priorJson.partial = undefined;
+      // asOf stays the time the numbers were actually fetched, so the page can
+      // say how old they are; checkedAt is this failed attempt.
+      priorJson.checkedAt = payload.asOf;
+      priorJson.warnings = [
+        'served from last-good cache: ' +
+          (ornnEnabled && !payload.spot ? 'Ornn spot unavailable; ' : '') +
+          (!hasForward ? 'no live Polymarket prices; ' : '') +
+          (failedMonths ? failedMonths + ' month(s) unreadable; ' : ''),
+        ...(priorJson.warnings || []),
+      ];
+      // no-store so we do not pin a degraded/stale answer at the edge for an hour.
+      return jsonResp(priorJson, 200, 'no-store');
+    }
   }
 
-  // No last-good yet: return the honest, possibly-thin fresh payload, uncached
-  // so the next request retries the upstreams.
-  payload.stale = !healthy;
+  // No usable last-good copy: return the honest, possibly-thin fresh payload,
+  // uncached so the next request retries the upstreams. It is NOT a last-good
+  // copy, so it is flagged partial, not stale.
+  payload.partial = true;
   return jsonResp(payload, 200, 'no-store');
 }
 
