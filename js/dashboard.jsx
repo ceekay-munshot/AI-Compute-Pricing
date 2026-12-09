@@ -2175,8 +2175,8 @@ function ForwardCurveChart({data,movement}){
         {anchor&&(
           <g>
             <line x1={xOf(anchor.date)} y1={pT} x2={xOf(anchor.date)} y2={H-pB} stroke="#cbd5e1" strokeWidth="1" strokeDasharray="2 3"/>
-            <text x={xOf(anchor.date)-4} y={pT+9} fontSize="8.5" fill="#6b7280" textAnchor="end" fontWeight="600">spot</text>
-            <text x={xOf(anchor.date)+4} y={pT+9} fontSize="8.5" fill={FWD_IMPLIED_COLOR} textAnchor="start" fontWeight="600">implied →</text>
+            <text x={xOf(anchor.date)-4} y={pT-4} fontSize="8.5" fill="#6b7280" textAnchor="end" fontWeight="600" paintOrder="stroke" stroke="#fff" strokeWidth="3" strokeLinejoin="round">spot</text>
+            <text x={xOf(anchor.date)+4} y={pT-4} fontSize="8.5" fill={FWD_IMPLIED_COLOR} textAnchor="start" fontWeight="600" paintOrder="stroke" stroke="#fff" strokeWidth="3" strokeLinejoin="round">implied →</text>
           </g>
         )}
 
@@ -2205,8 +2205,8 @@ function ForwardCurveChart({data,movement}){
         {!anchor&&actualAnchor&&(
           <g>
             <line x1={xOf(actualAnchor.date)} y1={pT} x2={xOf(actualAnchor.date)} y2={H-pB} stroke="#cbd5e1" strokeWidth="1" strokeDasharray="2 3"/>
-            <text x={xOf(actualAnchor.date)-4} y={pT+9} fontSize="8.5" fill={FWD_ACTUAL_COLOR} textAnchor="end" fontWeight="600">actual</text>
-            <text x={xOf(actualAnchor.date)+4} y={pT+9} fontSize="8.5" fill={FWD_IMPLIED_COLOR} textAnchor="start" fontWeight="600">implied →</text>
+            <text x={xOf(actualAnchor.date)-4} y={pT-4} fontSize="8.5" fill={FWD_ACTUAL_COLOR} textAnchor="end" fontWeight="600" paintOrder="stroke" stroke="#fff" strokeWidth="3" strokeLinejoin="round">actual</text>
+            <text x={xOf(actualAnchor.date)+4} y={pT-4} fontSize="8.5" fill={FWD_IMPLIED_COLOR} textAnchor="start" fontWeight="600" paintOrder="stroke" stroke="#fff" strokeWidth="3" strokeLinejoin="round">implied →</text>
           </g>
         )}
         {actualAnchor&&<circle cx={xOf(actualAnchor.date)} cy={yOf(actualAnchor.value)} r="3.5" fill={FWD_ACTUAL_COLOR} stroke="#fff" strokeWidth="1.2"><title>{"Actual on-demand median "+fwdMoney(actualAnchor.value)+"/GPU-hr (GetDeploying, "+actualAnchor.date+")"}</title></circle>}

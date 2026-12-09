@@ -6,3 +6,8 @@ dist/
 .cache/
 .tmp/
 *.log
+
+# Client deliverables (PDF briefs + their screenshots) are generated artifacts,
+# not dashboard source — kept out of the repo, same as the no-artifacts rule in
+# wrangler.toml. Delivered to the user directly, regenerable from scratchpad.
+build-output/
