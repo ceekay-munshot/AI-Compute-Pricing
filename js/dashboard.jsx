@@ -2022,8 +2022,10 @@ function GPUFinancialSubtab({fHist,fHistErr}){
      low-confidence (thin far-month) points are drawn distinctly, never invented.
 ═══════════════════════════════════════════════════════ */
 const FWD_GPUS=[{id:"H100",label:"H100"},{id:"H200",label:"H200"},{id:"B200",label:"B200"},{id:"B300",label:"B300"}];
-const FWD_SPOT_COLOR="#111827";   // real settled index
+const FWD_SPOT_COLOR="#111827";   // real settled index (Ornn, licensed only)
 const FWD_IMPLIED_COLOR="#2563eb"; // market-implied forward
+const FWD_ACTUAL_COLOR="#0d9488"; // GetDeploying actual rental price (free stand-in)
+const FWD_HIST_COLORS=["#64748b","#94a3b8","#cbd5e1"]; // past curves, recent→older
 
 function fwdMoney(v,dp=2){return v==null||!isFinite(v)?"—":"$"+Number(v).toFixed(dp);}
 // "YYYY-MM" of the current UTC month. A month before it has ended and is no
@@ -2054,7 +2056,7 @@ function fwdNiceTicks(max,count){
   return ticks;
 }
 
-function ForwardCurveChart({data}){
+function ForwardCurveChart({data,movement}){
   const [hover,setHover]=useState(null);
   const wrapRef=useRef(null);
   const W=880,H=360,pL=52,pR=18,pT=18,pB=44;
@@ -2062,10 +2064,16 @@ function ForwardCurveChart({data}){
   const hist=(data&&data.history)||[];
   const spot=data&&data.spot;
   const fwd=((data&&data.forward)||[]).filter(f=>f.median!=null);
+  // Free GetDeploying "actual" rental-price line (recent weeks), when present.
+  const actual=data&&data.actual;
+  const actualPts=(actual&&Array.isArray(actual.points))?actual.points.slice(-16):[];
+  const actualAnchor=actualPts.length?actualPts[actualPts.length-1]:null;
+  // Past curves rebuilt from Polymarket history (most-recent first), faded behind.
+  const mvSnaps=(movement&&movement.available&&Array.isArray(movement.snapshots))?movement.snapshots:[];
 
   // X domain: earliest actual → last implied month.
   const dateTs=d=>Date.parse(d+"T00:00:00Z");
-  const xDates=[...hist.map(h=>h.date),...(spot?[spot.date]:[]),...fwd.map(f=>f.date)];
+  const xDates=[...hist.map(h=>h.date),...(spot?[spot.date]:[]),...actualPts.map(a=>a.date),...fwd.map(f=>f.date)];
   if(xDates.length<2||!fwd.length){
     return <div style={{fontSize:12,color:"#6b7280",padding:"28px 8px",textAlign:"center"}}>Not enough data to draw the curve yet.</div>;
   }
@@ -2076,8 +2084,10 @@ function ForwardCurveChart({data}){
   const yRaw=[
     ...hist.map(h=>h.value),
     ...(spot?[spot.value]:[]),
+    ...actualPts.map(a=>a.value),
     ...fwd.map(f=>f.median),
     ...fwd.filter(f=>f.p75!=null).map(f=>f.p75),
+    ...mvSnaps.flatMap(s=>(s.points||[]).map(p=>p.median)),
   ].filter(v=>v!=null&&isFinite(v));
   const yTop=Math.max(...yRaw)*1.08;
   const ticks=fwdNiceTicks(yTop,4);
@@ -2173,11 +2183,33 @@ function ForwardCurveChart({data}){
         {/* p25–p75 band */}
         {bandPath&&<path d={bandPath} fill={FWD_IMPLIED_COLOR} opacity="0.12"/>}
 
+        {/* past curves (rebuilt from Polymarket history) — faded, behind current */}
+        {mvSnaps.map((s,si)=>{
+          const pts=(s.points||[]).filter(p=>p.median!=null).map(p=>({date:p.date,value:p.median})).sort((a,b)=>a.date<b.date?-1:1);
+          if(pts.length<2)return null;
+          return <polyline key={"mv"+si} points={poly(pts)} fill="none" stroke={FWD_HIST_COLORS[si%FWD_HIST_COLORS.length]} strokeWidth="1.5" strokeDasharray="4 3" opacity="0.9" strokeLinecap="round" strokeLinejoin="round"/>;
+        })}
+
+        {/* GetDeploying actual rental price (solid teal, recent weeks) */}
+        {actualPts.length>1&&(
+          <polyline points={poly(actualPts)} fill="none" stroke={FWD_ACTUAL_COLOR} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+        )}
+
         {/* implied forward (dashed median) */}
         <polyline points={poly(dashed)} fill="none" stroke={FWD_IMPLIED_COLOR} strokeWidth="2" strokeDasharray="6 4" strokeLinecap="round" strokeLinejoin="round"/>
 
-        {/* settled spot history (solid) */}
+        {/* settled spot history (solid) — Ornn, licensed only */}
         <polyline points={poly(solid)} fill="none" stroke={FWD_SPOT_COLOR} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+
+        {/* actual → implied divider (when the actual line stands in for the gated spot) */}
+        {!anchor&&actualAnchor&&(
+          <g>
+            <line x1={xOf(actualAnchor.date)} y1={pT} x2={xOf(actualAnchor.date)} y2={H-pB} stroke="#cbd5e1" strokeWidth="1" strokeDasharray="2 3"/>
+            <text x={xOf(actualAnchor.date)-4} y={pT+9} fontSize="8.5" fill={FWD_ACTUAL_COLOR} textAnchor="end" fontWeight="600">actual</text>
+            <text x={xOf(actualAnchor.date)+4} y={pT+9} fontSize="8.5" fill={FWD_IMPLIED_COLOR} textAnchor="start" fontWeight="600">implied →</text>
+          </g>
+        )}
+        {actualAnchor&&<circle cx={xOf(actualAnchor.date)} cy={yOf(actualAnchor.value)} r="3.5" fill={FWD_ACTUAL_COLOR} stroke="#fff" strokeWidth="1.2"><title>{"Actual on-demand median "+fwdMoney(actualAnchor.value)+"/GPU-hr (GetDeploying, "+actualAnchor.date+")"}</title></circle>}
 
         {/* forward month markers — filled = confident, hollow+dashed = thin */}
         {fwd.map((f,i)=>(
@@ -2214,9 +2246,13 @@ function ForwardCurveChart({data}){
 /* Table view of the same forward curve — month, implied median, likely range,
    traded volume and a confidence tag. Polymarket-derived figures only; the
    settled-spot row appears solely when Ornn is licensed on (never when gated). */
-function ForwardCurveTable({data}){
+function ForwardCurveTable({data,movement}){
   const gated=data.ornnGated===true;
+  const actual=data&&data.actual;
   const rows=(data.forward||[]);
+  // "How it's moved" columns: the same implied median on earlier dates.
+  const snaps=(movement&&movement.available&&Array.isArray(movement.snapshots))?movement.snapshots:[];
+  const snapMaps=snaps.map(s=>{const m={};for(const p of (s.points||[]))if(p.median!=null)m[p.month]=p.median;return m;});
   const th={textAlign:"right",padding:"7px 12px",fontSize:9.5,textTransform:"uppercase",letterSpacing:".05em",color:"#9ca3af",fontWeight:700,borderBottom:"1px solid #e5e7eb",whiteSpace:"nowrap"};
   const thL={...th,textAlign:"left"};
   const td={textAlign:"right",padding:"7px 12px",fontSize:12.5,color:"#111827",fontFamily:"ui-monospace,SFMono-Regular,Menlo,monospace",whiteSpace:"nowrap"};
@@ -2229,6 +2265,7 @@ function ForwardCurveTable({data}){
           <tr>
             <th style={thL}>Month</th>
             <th style={th}>Implied median</th>
+            {snaps.map((s,si)=><th key={"sh"+si} style={{...th,color:FWD_HIST_COLORS[si%FWD_HIST_COLORS.length]}}>{s.label}</th>)}
             <th style={th}>Likely range (p25–p75)</th>
             <th style={th}>Volume</th>
             <th style={{...th,textAlign:"center"}}>Liquidity</th>
@@ -2239,15 +2276,27 @@ function ForwardCurveTable({data}){
             <tr style={{background:"#f9fafb"}}>
               <td style={tdL}>Spot · today <span style={{fontWeight:400,color:"#9ca3af",fontSize:10}}>{data.spot.date}</span></td>
               <td style={{...td,fontWeight:700}}>{fwdMoney(data.spot.value)}</td>
+              {snaps.map((s,si)=><td key={"ss"+si} style={{...td,color:"#d1d5db"}}>—</td>)}
               <td style={{...td,color:"#d1d5db"}}>—</td>
               <td style={{...td,color:"#d1d5db"}}>—</td>
               <td style={{...td,textAlign:"center",fontSize:10,color:"#6b7280"}}>settled</td>
+            </tr>
+          )}
+          {gated&&actual&&(
+            <tr style={{background:"#f0fdfa"}}>
+              <td style={tdL}>Actual · today <span style={{fontWeight:400,color:"#9ca3af",fontSize:10}}>{actual.latest.date}</span></td>
+              <td style={{...td,fontWeight:700,color:FWD_ACTUAL_COLOR}}>{fwdMoney(actual.latest.value)}</td>
+              {snaps.map((s,si)=><td key={"as"+si} style={{...td,color:"#d1d5db"}}>—</td>)}
+              <td style={{...td,color:"#d1d5db"}}>—</td>
+              <td style={{...td,color:"#d1d5db"}}>—</td>
+              <td style={{...td,textAlign:"center",fontSize:10,color:FWD_ACTUAL_COLOR}}>GetDeploying</td>
             </tr>
           )}
           {rows.map(f=>(
             <tr key={f.month} style={{borderTop:"1px solid #f3f4f6"}}>
               <td style={tdL}>{f.label}</td>
               <td style={{...td,fontWeight:700,color:FWD_IMPLIED_COLOR}}>{fwdMoney(f.median)}</td>
+              {snapMaps.map((m,si)=><td key={"sv"+si} style={{...td,color:"#94a3b8"}}>{m[f.month]!=null?fwdMoney(m[f.month]):"—"}</td>)}
               <td style={{...td,color:"#374151"}}>{f.p25!=null&&f.p75!=null?fwdMoney(f.p25)+" – "+fwdMoney(f.p75):"—"}</td>
               <td style={{...td,color:"#6b7280"}}>{fwdVol(f.volume)}</td>
               <td style={{...td,textAlign:"center"}}>
@@ -2271,6 +2320,10 @@ function GPUForwardCurveSubtab(){
   const [data,setData]=useState(null);
   const [err,setErr]=useState(false);
   const loaded=useRef({});
+  const [showHist,setShowHist]=useState(false); // overlay past curves
+  const [movement,setMovement]=useState(null);
+  const [histLoading,setHistLoading]=useState(false);
+  const histRef=useRef({}); // cached movement per gpu
 
   useEffect(()=>{
     let cancelled=false;
@@ -2286,6 +2339,21 @@ function GPUForwardCurveSubtab(){
     return()=>{cancelled=true;};
   },[gpu,dataTick]);
 
+  // "How the curve has moved" is heavy, so fetch it lazily — only once the
+  // reader turns the overlay on — and cache per GPU.
+  useEffect(()=>{
+    if(!showHist)return;
+    if(histRef.current[gpu]){setMovement(histRef.current[gpu]);return;}
+    let cancelled=false;
+    setHistLoading(true);setMovement(null);
+    fetch("/api/gpu-forward-curve?gpu="+gpu+"&history=1&b="+BUILD,{cache:"default"})
+      .then(r=>r.ok?r.json():Promise.reject(r.status))
+      .then(j=>{if(cancelled)return;const mv=(j&&j.movement)?j.movement:{available:false};histRef.current[gpu]=mv;setMovement(mv);})
+      .catch(()=>{if(cancelled)return;setMovement({available:false,note:"couldn't load history"});})
+      .finally(()=>{if(!cancelled)setHistLoading(false);});
+    return()=>{cancelled=true;};
+  },[showHist,gpu]);
+
   const showing=data&&data.gpu===gpu;
   // Months that have already ended are dropped before anything reads the curve.
   const cur=fwdCurMonth();
@@ -2295,6 +2363,7 @@ function GPUForwardCurveSubtab(){
   const last=fwd.length?fwd[fwd.length-1]:null;
   const gated=showing&&data.ornnGated===true;
   const spotVal=showing&&data.spot?data.spot.value:null;
+  const actual=showing&&data.actual?data.actual:null; // free GetDeploying actual
   // The decline is measured from the real spot when Ornn is licensed on, else
   // from the nearest implied month (Polymarket) when the spot is gated off.
   const anchorVal=spotVal!=null?spotVal:(first?first.median:null);
@@ -2339,26 +2408,35 @@ function GPUForwardCurveSubtab(){
           {/* KPI chips — the spot chip becomes a licensing-pending placeholder
               when Ornn is gated off, so no Ornn value is ever displayed. */}
           <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:8,marginBottom:gated?8:12}}>
-            {gated
-              ? <KBox label="Spot · Ornn OCPI" value="licensing pending" sub="omitted until data licence is in place" bg="#f3f4f6" fg="#9ca3af"/>
-              : <KBox label="Spot · Ornn OCPI" value={fwdMoney(spotVal)} sub={(data.spot?data.spot.date:"—")+" · settled $/GPU-hr"} bg="#f3f4f6" fg="#111827"/>}
+            {!gated
+              ? <KBox label="Spot · Ornn OCPI" value={fwdMoney(spotVal)} sub={(data.spot?data.spot.date:"—")+" · settled $/GPU-hr"} bg="#f3f4f6" fg="#111827"/>
+              : actual
+                ? <KBox label="Actual · GetDeploying" value={fwdMoney(actual.latest.value)} sub={actual.latest.date+" · on-demand median (comparable, not Ornn)"} bg="#f0fdfa" fg={FWD_ACTUAL_COLOR}/>
+                : <KBox label="Spot · Ornn OCPI" value="licensing pending" sub="omitted until data licence is in place" bg="#f3f4f6" fg="#9ca3af"/>}
             <KBox label={last?("Implied "+last.label+" · median"):"Implied · median"} value={last?fwdMoney(last.median):"—"} sub={last?(last.confident?"middle-50% "+fwdMoney(last.p25)+"–"+fwdMoney(last.p75):"thin liquidity · range "+fwdMoney(last.p25)+"–"+fwdMoney(last.p75)):"—"} bg="#eff6ff" fg={FWD_IMPLIED_COLOR}/>
             <KBox label={"Implied move to "+(last?last.label:"furthest month")} value={changePct==null?"—":(changePct>0?"+":"")+changePct.toFixed(0)+"%"} sub={last?((gated?(first?first.label:"near"):"spot")+" → "+last.label+" (median)"):"—"} bg={changePct!=null&&changePct<0?"#f0fdf4":"#fef2f2"} fg={changePct!=null&&changePct<0?"#059669":"#dc2626"}/>
           </div>
           {/* Chart / Table */}
           <div style={{...S.card,padding:"12px 14px 10px"}}>
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8,gap:10,flexWrap:"wrap"}}>
-              <span style={{fontSize:12,fontWeight:600,color:"#374151"}}>{data.label} · {gated?"implied forward":"spot → implied forward"} <span style={{fontWeight:400,color:"#9ca3af"}}>· $/GPU-hour</span></span>
-              <div style={{display:"inline-flex",border:"0.5px solid #e5e7eb",borderRadius:8,overflow:"hidden",flexShrink:0}}>
-                {[{id:"chart",label:"Chart"},{id:"table",label:"Table"}].map(v=>{
-                  const active=view===v.id;
-                  return(
-                    <button key={v.id} onClick={()=>setView(v.id)} aria-pressed={active}
-                      style={{fontSize:11,padding:"5px 15px",border:"none",background:active?FWD_IMPLIED_COLOR:"#fff",color:active?"#fff":"#6b7280",cursor:"pointer",fontFamily:"inherit",fontWeight:active?600:500}}>
-                      {v.label}
-                    </button>
-                  );
-                })}
+              <span style={{fontSize:12,fontWeight:600,color:"#374151"}}>{data.label} · {gated?(actual?"actual → implied forward":"implied forward"):"spot → implied forward"} <span style={{fontWeight:400,color:"#9ca3af"}}>· $/GPU-hour</span></span>
+              <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}>
+                <button onClick={()=>setShowHist(h=>!h)} aria-pressed={showHist}
+                  style={{fontSize:11,padding:"5px 12px",borderRadius:8,border:"0.5px solid "+(showHist?FWD_IMPLIED_COLOR:"#e5e7eb"),background:showHist?"#eff6ff":"#fff",color:showHist?FWD_IMPLIED_COLOR:"#6b7280",cursor:"pointer",fontFamily:"inherit",fontWeight:showHist?600:500,display:"inline-flex",alignItems:"center",gap:6}}>
+                  {histLoading&&showHist?<Spin size={10} color={FWD_IMPLIED_COLOR}/>:<span style={{fontSize:12,lineHeight:1}}>⟲</span>}
+                  How it&rsquo;s moved
+                </button>
+                <div style={{display:"inline-flex",border:"0.5px solid #e5e7eb",borderRadius:8,overflow:"hidden"}}>
+                  {[{id:"chart",label:"Chart"},{id:"table",label:"Table"}].map(v=>{
+                    const active=view===v.id;
+                    return(
+                      <button key={v.id} onClick={()=>setView(v.id)} aria-pressed={active}
+                        style={{fontSize:11,padding:"5px 15px",border:"none",background:active?FWD_IMPLIED_COLOR:"#fff",color:active?"#fff":"#6b7280",cursor:"pointer",fontFamily:"inherit",fontWeight:active?600:500}}>
+                        {v.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
             {(data.stale||data.partial)&&(
@@ -2368,15 +2446,38 @@ function GPUForwardCurveSubtab(){
                   : <>Some months could not be loaded on the latest refresh — showing the ones that did. Retrying automatically.</>}
               </div>
             )}
-            {view==="chart"?<ForwardCurveChart data={curve}/>:<ForwardCurveTable data={curve}/>}
+            {view==="chart"?<ForwardCurveChart data={curve} movement={showHist?movement:null}/>:<ForwardCurveTable data={curve} movement={showHist?movement:null}/>}
+            {view==="table"&&showHist&&(
+              <div style={{fontSize:9.5,color:"#9ca3af",marginTop:8,lineHeight:1.5}}>
+                {histLoading?"Rebuilding past curves from Polymarket’s odds history…"
+                  :(movement&&movement.available?"Extra columns show the same implied median on earlier dates — rebuilt from Polymarket’s odds history (since "+(movement.earliest||"launch")+"). It deepens as more days pass."
+                    :"Not enough history yet — these markets are only a few weeks old; the earlier-date columns fill in over the coming weeks.")}
+              </div>
+            )}
             {/* Legend — chart view only */}
             {view==="chart"&&(
+            <>
             <div style={{display:"flex",flexWrap:"wrap",gap:"6px 16px",marginTop:10,fontSize:10.5,color:"#374151"}}>
               {!gated&&<span style={{display:"inline-flex",alignItems:"center",gap:6}}><svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke={FWD_SPOT_COLOR} strokeWidth="2"/></svg>Ornn OCPI settled spot</span>}
+              {actual&&<span style={{display:"inline-flex",alignItems:"center",gap:6}}><svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke={FWD_ACTUAL_COLOR} strokeWidth="2"/></svg>actual rental price (GetDeploying)</span>}
               <span style={{display:"inline-flex",alignItems:"center",gap:6}}><svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke={FWD_IMPLIED_COLOR} strokeWidth="2" strokeDasharray="5 3"/></svg>Polymarket-implied (median)</span>
               <span style={{display:"inline-flex",alignItems:"center",gap:6}}><span style={{width:18,height:9,background:FWD_IMPLIED_COLOR,opacity:0.12,borderRadius:2,display:"inline-block"}}/>likely range (p25–p75)</span>
               <span style={{display:"inline-flex",alignItems:"center",gap:6}}><svg width="12" height="12"><circle cx="6" cy="6" r="4" fill="#fff" stroke={FWD_IMPLIED_COLOR} strokeWidth="1.4" strokeDasharray="2.5 1.5"/></svg>thin far-month liquidity</span>
+              {showHist&&movement&&movement.available&&(movement.snapshots||[]).map((s,si)=>(
+                <span key={"mvl"+si} style={{display:"inline-flex",alignItems:"center",gap:6}}><svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke={FWD_HIST_COLORS[si%FWD_HIST_COLORS.length]} strokeWidth="1.5" strokeDasharray="4 3"/></svg>curve {s.label}</span>
+              ))}
             </div>
+            {actual&&<div style={{fontSize:9.5,color:"#9ca3af",marginTop:6,lineHeight:1.5}}>The <b style={{color:FWD_ACTUAL_COLOR}}>actual</b> line is GetDeploying&rsquo;s on-demand median rental price — a comparable real-world price, <b>not</b> the Ornn index the market settles on, so the two are related but not an exact match.</div>}
+            {showHist&&(
+              <div style={{fontSize:9.5,color:"#9ca3af",marginTop:4,lineHeight:1.5}}>
+                {histLoading
+                  ? "Rebuilding past curves from Polymarket’s odds history…"
+                  : (movement&&movement.available
+                      ? "Faded lines show where the curve sat on earlier dates — rebuilt from Polymarket’s own odds history (data since "+(movement.earliest||"launch")+"). This view deepens as more days pass."
+                      : "Not enough history yet to show how the curve has moved — these markets are only a few weeks old, so this fills in over the coming weeks.")}
+              </div>
+            )}
+            </>
             )}
           </div>
 
@@ -2384,7 +2485,7 @@ function GPUForwardCurveSubtab(){
           <div style={{marginTop:10,fontSize:10,color:"#9ca3af",lineHeight:1.6}}>
             As of <b style={{color:"#6b7280",fontWeight:600}}>{(data.spot&&data.spot.date)||(data.asOf||"").slice(0,10)||"—"}</b> ·{" "}
             {gated
-              ? <>Source: <a href="https://polymarket.com" target="_blank" rel="noopener noreferrer" style={{color:"#6b7280"}}>Polymarket</a> (implied forward, settling on the Ornn OCPI index). </>
+              ? <>Sources: <a href="https://polymarket.com" target="_blank" rel="noopener noreferrer" style={{color:"#6b7280"}}>Polymarket</a> (implied forward, settling on the Ornn OCPI index){actual?<> · <a href="https://getdeploying.com/gpus" target="_blank" rel="noopener noreferrer" style={{color:"#6b7280"}}>GetDeploying</a> (actual rental price, CC BY 4.0)</>:null}. </>
               : <>Sources: <a href="https://data.ornn.com" target="_blank" rel="noopener noreferrer" style={{color:"#6b7280"}}>Ornn Data — OCPI</a> (settled spot index) · <a href="https://polymarket.com" target="_blank" rel="noopener noreferrer" style={{color:"#6b7280"}}>Polymarket</a> (implied forward). </>}
             Forward prices are derived from prediction-market odds and are market-implied, not a guarantee.
             {data.warnings&&data.warnings.length>0&&<><br/><span style={{color:"#b45309"}}>{data.warnings.join(" · ")}</span></>}

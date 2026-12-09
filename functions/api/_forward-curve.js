@@ -42,10 +42,12 @@ const MONTH_SHORT = [
  * the rest of the GPU tab uses.
  */
 export const GPU_MAP = {
-  H100: { ornn: 'H100 SXM', pm: 'h100', label: 'Nvidia H100' },
-  H200: { ornn: 'H200', pm: 'h200', label: 'Nvidia H200' },
-  B200: { ornn: 'B200', pm: 'b200', label: 'Nvidia B200' },
-  B300: { ornn: 'B300', pm: 'b300', label: 'Nvidia B300' },
+  H100: { ornn: 'H100 SXM', pm: 'h100', label: 'Nvidia H100', gd: 'nvidia-h100' },
+  H200: { ornn: 'H200', pm: 'h200', label: 'Nvidia H200', gd: 'nvidia-h200' },
+  B200: { ornn: 'B200', pm: 'b200', label: 'Nvidia B200', gd: 'nvidia-b200' },
+  // GetDeploying tracks GB200, not B300 — no comparable actual for B300, so `gd`
+  // is null and the actual line is simply omitted for it.
+  B300: { ornn: 'B300', pm: 'b300', label: 'Nvidia B300', gd: null },
 };
 
 export const FORWARD_GPUS = Object.keys(GPU_MAP);
@@ -489,4 +491,126 @@ export function computeForwardCurve({ gpu, ornnLatest, ornnHistory, events, now,
     monthsListed: listed,
     warnings,
   };
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * Curve-over-time reconstruction.
+ *
+ * Polymarket stores each market's Yes-price as an hourly time series, so the
+ * forward curve AS IT STOOD on a past date can be rebuilt from real odds —
+ * nothing is invented. The route fetches each strike's history; these pure
+ * helpers turn "every strike's Yes-price at timestamp T" back into the implied
+ * median per month, exactly as the live curve is built from today's prices.
+ * ───────────────────────────────────────────────────────────────────────── */
+
+/** The Yes clobTokenId of a market (resolved by outcome label), or null. */
+export function marketYesToken(market) {
+  const toks = safeJsonArray(market && market.clobTokenIds);
+  if (!toks || !toks.length) return null;
+  const outs = safeJsonArray(market && market.outcomes);
+  let yi = 0;
+  if (outs && outs.length) {
+    const i = outs.findIndex(o => /^\s*yes\s*$/i.test(String(o)));
+    if (i >= 0) yi = i;
+  }
+  const t = toks[yi];
+  return t == null ? null : String(t);
+}
+
+/**
+ * Last-observation-carried-forward price lookup. `points` is a token's history
+ * [{timestamp, price}] ascending (seconds). Returns the price of the latest
+ * point at or before `tsSec`, or null if `tsSec` predates the market (so a
+ * month that did not exist yet contributes nothing, never a guess).
+ */
+export function priceAtOrBefore(points, tsSec) {
+  if (!Array.isArray(points) || !points.length) return null;
+  if (tsSec < points[0].timestamp) return null;
+  let lo = 0, hi = points.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].timestamp <= tsSec) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+  }
+  if (ans < 0) return null;
+  const p = Number(points[ans].price);
+  return isFinite(p) ? Math.min(1, Math.max(0, p)) : null;
+}
+
+/** Clean a reconstructed [{K, p}] ladder: sort by strike, dedup, clamp the
+ *  survival function monotonically non-increasing — the same shape rule the
+ *  live ladder obeys. */
+export function cleanKPLadder(rows) {
+  const sorted = (rows || [])
+    .filter(r => r && isFinite(r.K) && r.p != null && isFinite(r.p))
+    .map(r => ({ K: +r.K, p: Math.min(1, Math.max(0, +r.p)) }))
+    .sort((a, b) => a.K - b.K);
+  const dedup = [];
+  for (const r of sorted) {
+    const prev = dedup[dedup.length - 1];
+    if (prev && prev.K === r.K) continue;
+    dedup.push(r);
+  }
+  for (let i = 1; i < dedup.length; i++) {
+    if (dedup[i].p > dedup[i - 1].p) dedup[i].p = dedup[i - 1].p;
+  }
+  return dedup;
+}
+
+/**
+ * Rebuild the implied median per month as of `tsSec`. `months` is
+ * [{year, month, markets}]; `historyByToken` maps a Yes token id to its
+ * ascending [{timestamp, price}] series. A month with no bracketable median at
+ * that time comes back median:null (not plotted), never extrapolated.
+ */
+export function reconstructCurveAt(months, historyByToken, tsSec) {
+  const out = [];
+  for (const mm of months || []) {
+    const rows = [];
+    for (const market of mm.markets || []) {
+      const K = parseStrike(market);
+      const tok = marketYesToken(market);
+      if (K == null || !tok) continue;
+      const p = priceAtOrBefore(historyByToken[tok], tsSec);
+      if (p == null) continue;
+      rows.push({ K, p });
+    }
+    const ladder = cleanKPLadder(rows);
+    const median = ladder.length >= 2 ? crossingStrike(ladder, 0.5) : null;
+    out.push({
+      month: monthId(mm.year, mm.month),
+      label: monthLabel(mm.year, mm.month),
+      date: monthEndDate(mm.year, mm.month),
+      median: median != null ? round(median) : null,
+    });
+  }
+  return out;
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * GetDeploying "actual" rental price (the free, licence-clear stand-in for the
+ * Ornn settlement index). GetDeploying publishes a weekly on-demand median $/hr
+ * per GPU under CC BY. It is a DIFFERENT measure from the Ornn index the market
+ * settles on, so it is labelled a comparable market price, not the settlement.
+ * ───────────────────────────────────────────────────────────────────────── */
+
+/**
+ * Normalize a GetDeploying dataset JSON (`{meta, data:[{date, billing_type,
+ * provider_median_price, ...}]}`) into on-demand `[{date, value}]`, oldest
+ * first, kept to the most recent `maxPoints`.
+ */
+export function actualFromGetDeploying(json, maxPoints = 180) {
+  if (!json || !Array.isArray(json.data)) return [];
+  const pts = [];
+  for (const r of json.data) {
+    if (!r || r.billing_type !== 'ON_DEMAND') continue;
+    const v = Number(r.provider_median_price);
+    if (!(v > 0) || typeof r.date !== 'string') continue;
+    pts.push({ date: r.date.slice(0, 10), value: round(v, 4) });
+  }
+  pts.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  // Collapse duplicate dates (keep last) and cap length.
+  const byDate = new Map();
+  for (const p of pts) byDate.set(p.date, p);
+  const uniq = [...byDate.values()];
+  return uniq.slice(Math.max(0, uniq.length - maxPoints));
 }

@@ -33,6 +33,11 @@ import {
   pruneExpiredMonths,
   fallbackHorizon,
   currentMonthId,
+  marketYesToken,
+  priceAtOrBefore,
+  cleanKPLadder,
+  reconstructCurveAt,
+  actualFromGetDeploying,
 } from '../_forward-curve.js';
 
 /** A rung in Polymarket's wire shape: strike in the title, prices JSON-encoded. */
@@ -312,4 +317,80 @@ test('computeForwardCurve warns, never throws, when both sources are empty', () 
   assert.deepEqual(out.history, []);
   assert.deepEqual(out.forward, []);
   assert.ok(out.warnings.length >= 2);
+});
+
+/* ── curve-over-time reconstruction ─────────────────────────────────────── */
+
+function tokRung(strike, yesProb, yesToken) {
+  const r = rung(strike, yesProb);
+  r.clobTokenIds = JSON.stringify([yesToken, 'no-' + yesToken]);
+  return r;
+}
+
+test('marketYesToken resolves the Yes token by outcome label, even reversed', () => {
+  assert.equal(marketYesToken({ outcomes: '["Yes","No"]', clobTokenIds: '["YES1","NO1"]' }), 'YES1');
+  assert.equal(marketYesToken({ outcomes: '["No","Yes"]', clobTokenIds: '["NO1","YES1"]' }), 'YES1');
+  assert.equal(marketYesToken({ clobTokenIds: '[]' }), null);
+});
+
+test('priceAtOrBefore steps backward and returns null before the first point', () => {
+  const pts = [{ timestamp: 100, price: 0.9 }, { timestamp: 200, price: 0.6 }, { timestamp: 300, price: 0.4 }];
+  assert.equal(priceAtOrBefore(pts, 50), null, 'before market existed → null, never a guess');
+  assert.equal(priceAtOrBefore(pts, 100), 0.9);
+  assert.equal(priceAtOrBefore(pts, 250), 0.6, 'carry last observation forward');
+  assert.equal(priceAtOrBefore(pts, 9999), 0.4);
+  assert.equal(priceAtOrBefore([], 100), null);
+});
+
+test('cleanKPLadder sorts, dedups and clamps the survival function monotonic', () => {
+  const l = cleanKPLadder([{ K: 3.2, p: 0.4 }, { K: 2.8, p: 0.8 }, { K: 3.0, p: 0.9 }, { K: 2.8, p: 0.1 }]);
+  assert.deepEqual(l.map(r => r.K), [2.8, 3.0, 3.2]);
+  assert.deepEqual(l.map(r => r.p), [0.8, 0.8, 0.4], '3.0 clamped down to its 2.8 neighbour');
+});
+
+test('reconstructCurveAt rebuilds the implied median at a past timestamp', () => {
+  const months = [{
+    year: 2027, month: 3, markets: [
+      tokRung(2.80, 0.9, 'A'), tokRung(3.00, 0.6, 'B'), tokRung(3.20, 0.4, 'C'), tokRung(3.40, 0.2, 'D'),
+    ],
+  }];
+  const historyByToken = {
+    A: [{ timestamp: 100, price: 0.95 }, { timestamp: 200, price: 0.90 }],
+    B: [{ timestamp: 100, price: 0.70 }, { timestamp: 200, price: 0.60 }],
+    C: [{ timestamp: 100, price: 0.55 }, { timestamp: 200, price: 0.40 }],
+    D: [{ timestamp: 100, price: 0.30 }, { timestamp: 200, price: 0.20 }],
+  };
+  const out = reconstructCurveAt(months, historyByToken, 150);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].month, '2027-03');
+  assert.ok(out[0].median > 3.2 && out[0].median < 3.4, 'median ≈ 3.23, got ' + out[0].median);
+});
+
+test('reconstructCurveAt yields null median before the market existed — no extrapolation', () => {
+  const months = [{ year: 2027, month: 3, markets: [tokRung(3.0, 0.6, 'B'), tokRung(3.2, 0.4, 'C')] }];
+  const historyByToken = { B: [{ timestamp: 1000, price: 0.6 }], C: [{ timestamp: 1000, price: 0.4 }] };
+  const out = reconstructCurveAt(months, historyByToken, 500);
+  assert.equal(out[0].median, null);
+});
+
+/* ── GetDeploying "actual" line ─────────────────────────────────────────── */
+
+test('actualFromGetDeploying keeps on-demand points, oldest-first, dedups dates', () => {
+  const json = { meta: { last_snapshot: '2026-12-09' }, data: [
+    { date: '2026-12-01', billing_type: 'ON_DEMAND', provider_median_price: 3.5 },
+    { date: '2026-12-01', billing_type: 'SPOT', provider_median_price: 1.1 },        // skipped: not on-demand
+    { date: '2026-12-08', billing_type: 'ON_DEMAND', provider_median_price: 3.73 },
+    { date: '2026-11-24', billing_type: 'ON_DEMAND', provider_median_price: 3.4 },
+    { date: '2026-12-08', billing_type: 'ON_DEMAND', provider_median_price: 3.8 },   // dup date → last kept
+  ]};
+  const pts = actualFromGetDeploying(json);
+  assert.deepEqual(pts.map(p => p.date), ['2026-11-24', '2026-12-01', '2026-12-08']);
+  assert.equal(pts[pts.length - 1].value, 3.8, 'duplicate date keeps the last value');
+  assert.equal(pts[0].value, 3.4);
+});
+
+test('actualFromGetDeploying returns [] on junk', () => {
+  assert.deepEqual(actualFromGetDeploying(null), []);
+  assert.deepEqual(actualFromGetDeploying({ data: 'nope' }), []);
+  assert.deepEqual(actualFromGetDeploying({ data: [{ date: 'x', billing_type: 'ON_DEMAND', provider_median_price: 0 }] }), []);
 });
