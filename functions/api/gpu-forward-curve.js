@@ -71,6 +71,11 @@ import {
   eventsFromSeries,
   pruneExpiredMonths,
   computeForwardCurve,
+  parseStrike,
+  parseYesProb,
+  marketYesToken,
+  reconstructCurveAt,
+  actualFromGetDeploying,
 } from './_forward-curve.js';
 
 const CORS = {
@@ -81,6 +86,18 @@ const CORS = {
 
 const ORNN_BASE = 'https://data.ornn.com/api/public-index';
 const GAMMA_BASE = 'https://gamma-api.polymarket.com';
+const DATA_API_BASE = 'https://data-api.polymarket.com/v2';
+const GETDEPLOYING_DATASET = 'https://getdeploying.com/dataset/gpu-prices/';
+
+// "How the curve has moved": reference points we rebuild the past curve at.
+const HISTORY_REFS_DAYS = [7, 30];       // ~1 week ago, ~1 month ago
+const HISTORY_CONCURRENCY = 6;
+// Only strikes whose price today sits in this band can bracket the p=0.5 median
+// within the window we reconstruct; fetching the dead 0/1 strikes' history would
+// just be upstream load. Wide enough to be safe across weeks of drift.
+const HISTORY_ACTIVE_BAND = [0.01, 0.99];
+// GetDeploying's weekly dataset is ~100 KB per GPU; cf-cache it a few hours.
+const GD_DATASET_TTL = 3 * 3600;
 
 // Generic client name — never the user's identity. Some APIs want a UA; this
 // keeps the dashboard anonymous.
@@ -226,7 +243,128 @@ async function loadEvents(pmToken, now) {
   return { events, failedMonths: events.filter(e => e.failed).length, discovery: 'slug' };
 }
 
-async function buildPayload(context, gpu) {
+/** Fetch one Yes token's hourly price history (ascending); [] on any miss. */
+async function fetchTokenHistory(tok) {
+  try {
+    const res = await fetch(
+      `${DATA_API_BASE}/prices-history?token_id=${encodeURIComponent(tok)}&interval=max&bucket_seconds=3600`,
+      { headers: FETCH_HEADERS, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+    );
+    if (!res.ok) return [];
+    const j = await res.json();
+    const pts = j && Array.isArray(j.data) ? j.data : Array.isArray(j) ? j : [];
+    return pts
+      .filter(p => p && p.timestamp != null && p.price != null)
+      .map(p => ({ timestamp: Number(p.timestamp), price: Number(p.price) }))
+      .filter(p => isFinite(p.timestamp) && isFinite(p.price))
+      .sort((a, b) => a.timestamp - b.timestamp);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * "How the curve has moved" — rebuild the implied median curve at a couple of
+ * past dates from Polymarket's own odds history. Heavy (one history fetch per
+ * active strike), so only done on ?history=1 and cached. Best-effort.
+ */
+async function buildHistory(events, now) {
+  try {
+    const months = [];
+    const tokenSet = new Set();
+    for (const e of events || []) {
+      const markets = e && e.event && Array.isArray(e.event.markets) ? e.event.markets : null;
+      if (!markets || !markets.length) continue;
+      const active = markets.filter(m => {
+        const p = parseYesProb(m);
+        return p != null && p >= HISTORY_ACTIVE_BAND[0] && p <= HISTORY_ACTIVE_BAND[1] &&
+          parseStrike(m) != null && marketYesToken(m);
+      });
+      if (!active.length) continue;
+      months.push({ year: e.year, month: e.month, markets: active });
+      for (const m of active) tokenSet.add(marketYesToken(m));
+    }
+    const tokens = [...tokenSet];
+    if (!tokens.length) return { available: false, note: 'no tradable strikes to reconstruct from' };
+
+    const histories = await mapLimit(tokens, HISTORY_CONCURRENCY, fetchTokenHistory);
+    const historyByToken = {};
+    let earliest = Infinity;
+    tokens.forEach((tok, i) => {
+      historyByToken[tok] = histories[i];
+      if (histories[i].length) earliest = Math.min(earliest, histories[i][0].timestamp);
+    });
+    if (!isFinite(earliest)) return { available: false, note: 'Polymarket price history unavailable' };
+
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const refs = [];
+    for (const d of HISTORY_REFS_DAYS) {
+      const ts = nowSec - d * 86400;
+      if (ts >= earliest) refs.push({ ts, daysAgo: d, label: d === 7 ? '1 week ago' : d + ' days ago' });
+    }
+    if (!refs.some(r => Math.abs(r.ts - earliest) < 86400)) {
+      refs.push({ ts: earliest + 3600, daysAgo: Math.round((nowSec - earliest) / 86400), label: 'at launch' });
+    }
+    refs.sort((a, b) => b.ts - a.ts);
+
+    const snapshots = [];
+    for (const ref of refs) {
+      const points = reconstructCurveAt(months, historyByToken, ref.ts);
+      if (points.some(p => p.median != null)) {
+        snapshots.push({
+          daysAgo: ref.daysAgo, label: ref.label,
+          date: new Date(ref.ts * 1000).toISOString().slice(0, 10),
+          points,
+        });
+      }
+    }
+    if (!snapshots.length) return { available: false, note: 'not enough history yet' };
+
+    return {
+      available: true,
+      reconstructedFrom: 'Polymarket odds history',
+      earliest: new Date(earliest * 1000).toISOString().slice(0, 10),
+      snapshots,
+    };
+  } catch {
+    return { available: false, note: 'history reconstruction failed' };
+  }
+}
+
+/**
+ * The free "actual" rental-price line from GetDeploying (CC BY). A different
+ * measure from the Ornn settlement index, so the UI labels it as a comparable
+ * market price, not the settlement. Best-effort; null when unavailable or (for
+ * B300) when GetDeploying has no matching GPU.
+ */
+async function buildActual(gpu) {
+  const slug = GPU_MAP[gpu] && GPU_MAP[gpu].gd;
+  if (!slug) return null; // e.g. B300 — GetDeploying tracks GB200, not B300
+  try {
+    const res = await fetch(`${GETDEPLOYING_DATASET}${encodeURIComponent(slug)}.json`, {
+      headers: { 'Accept': 'application/json', 'User-Agent': 'ai-compute-pricing-dashboard' },
+      cf: { cacheTtl: GD_DATASET_TTL, cacheEverything: true },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const points = actualFromGetDeploying(json);
+    if (!points.length) return null;
+    const latest = points[points.length - 1];
+    return {
+      source: 'GetDeploying',
+      sourceUrl: 'https://getdeploying.com/gpus',
+      measure: 'on-demand median $/GPU-hr across providers',
+      note: 'A comparable real-world rental price, not the Ornn settlement index the market trades on.',
+      latest,
+      points,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function buildPayload(context, gpu, wantHistory) {
   const map = GPU_MAP[gpu];
   const now = new Date();
 
@@ -243,7 +381,11 @@ async function buildPayload(context, gpu) {
     ? fetchJson(`${ORNN_BASE}/gpu/${encodeURIComponent(map.ornn)}/index-history`).then(r => r.json).catch(() => null)
     : Promise.resolve(null);
 
-  const [ornnLatest, ornnHistory, loaded] = await Promise.all([ornnLatestP, ornnHistoryP, eventsP]);
+  // The free GetDeploying "actual" line fetches in parallel (always on; it is
+  // public CC BY data, unrelated to the Ornn licence).
+  const actualP = buildActual(gpu);
+
+  const [ornnLatest, ornnHistory, loaded, actual] = await Promise.all([ornnLatestP, ornnHistoryP, eventsP, actualP]);
   const { events, failedMonths, discovery } = loaded;
 
   const payload = computeForwardCurve({ gpu, ornnLatest, ornnHistory, events, now, ornnEnabled });
@@ -259,6 +401,13 @@ async function buildPayload(context, gpu) {
   if (failedMonths) {
     payload.warnings.push(`${failedMonths} Polymarket month(s) could not be fetched`);
   }
+
+  // Free GetDeploying "actual" line (always, when available).
+  if (actual) payload.actual = actual;
+
+  // Curve-over-time reconstruction (only when asked for — it is heavy). Kept
+  // under `movement` so it never collides with `history` (the Ornn spot series).
+  if (wantHistory) payload.movement = await buildHistory(events, now);
 
   // "Healthy" = at least one plottable implied price, and — only when Ornn is
   // licensed on — a real spot too. A gated payload with a good forward is
@@ -320,9 +469,14 @@ export async function onRequestGet(context) {
       'no-store'
     );
   }
+  // ?history=1 adds the heavy curve-over-time reconstruction. Cached under its
+  // own key so the default (light) curve request is never slowed by it.
+  const wantHistory = ['1', 'true', 'yes', 'on'].includes(
+    String(url.searchParams.get('history') || '').toLowerCase()
+  );
   return withEdgeCache(
     context,
-    { params: { gpu }, ttl: EDGE_TTL, browserTtl: BROWSER_TTL },
-    () => buildPayload(context, gpu)
+    { params: { gpu, history: wantHistory ? '1' : '' }, ttl: EDGE_TTL, browserTtl: BROWSER_TTL },
+    () => buildPayload(context, gpu, wantHistory)
   );
 }
