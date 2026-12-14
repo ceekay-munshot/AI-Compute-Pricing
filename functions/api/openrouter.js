@@ -52,7 +52,10 @@
 import { fetchModelUsage } from './_openrouter-rankings.js';
 
 // FIRECRAWL_API_KEY is read from the environment (Cloudflare Pages secret) at request time.
-const FIRECRAWL_BASE    = 'https://api.firecrawl.dev/v1';
+const FIRECRAWL_BASE    = 'https://api.firecrawl.dev/v2';
+// /extract deliberately stays on v1: Firecrawl's v1 shutdown does not cover
+// /v1/extract, and its migration guide says to leave those calls unchanged.
+const FIRECRAWL_V1_EXTRACT_URL = 'https://api.firecrawl.dev/v1/extract';
 
 /**
  * "deepseek-v4-flash-20260731" → "DeepSeek V4 Flash 0731"
@@ -243,7 +246,7 @@ async function scrapeRankings(targetUrl, env) {
 
   /* ── Attempt 1: structured extract ─────────────────────────── */
   try {
-    const extRes = await fetch(FIRECRAWL_BASE + '/extract', {
+    const extRes = await fetch(FIRECRAWL_V1_EXTRACT_URL, {
       method: 'POST',
       headers: {
         'Authorization': 'Bearer ' + env.FIRECRAWL_API_KEY,
@@ -310,7 +313,8 @@ async function scrapeRankings(targetUrl, env) {
         url:             targetUrl,
         formats:         ['markdown'],
         onlyMainContent: true,
-        waitFor:         7000   // rankings table is JS-rendered
+        waitFor:         7000,  // rankings table is JS-rendered
+        maxAge:          0      // v2 defaults to a 2-day cache; 0 keeps v1's always-fresh behaviour
       })
     });
 
