@@ -453,7 +453,7 @@ const FRONTIER_REFERENCE_PROVIDERS = [
    we don't pick up unrelated text. The set of observed names is normalized
    the same way pricepertoken model strings are (lowercased, punctuation
    stripped) so drift comparison against providerCatalog is apples-to-apples. */
-const FIRECRAWL_BASE = 'https://api.firecrawl.dev/v1';
+const FIRECRAWL_BASE = 'https://api.firecrawl.dev/v2';
 const FIRECRAWL_TIMEOUT_MS = 25000;
 const EXTERNAL_PROVIDERS = [
   {
@@ -949,6 +949,7 @@ async function fetchFirecrawlMarkdown(env, url) {
         url,
         formats: ['markdown'],
         onlyMainContent: true,
+        maxAge: 0,   // v2 defaults to a 2-day cache; 0 keeps v1's always-fresh behaviour
       }),
       signal: ctrl.signal,
     });
